@@ -1,0 +1,27 @@
+KACHELKATER 1.0 FöR FREEGEOS
+============================
+
+Lege bunte Kachelteile auf den Ofen. Volle Reihen und Spalten
+verschwinden. Endlos-Spiel und 60 Aufgaben; der Kater schaut zu.
+
+INSTALLATION
+  KACHEL.GEO in den Ordner WORLD der FreeGEOS-Installation kopieren
+  und im GeoManager "Kachelkater" îffnen.
+  KACHELEC.GEO ist die FehlerprÅf-Version.
+
+BEDIENUNG
+  Teil ziehen, oder Klick auf Teil und Platz   legen
+  1, 2, 3, Tab                   Teil nehmen
+  Pfeiltasten, Leertaste         schieben und legen
+  Esc                            zurÅck ins Regal
+  Z                              letztes Teil zurÅcknehmen
+  H                              Tipp
+  N, F2                          von vorn
+  E, A                           Endlos-Spiel, Aufgabe auswÑhlen
+  V                              volle Fenstergrî·e ein/aus
+  T                              Tîne ein/aus
+
+USERDATA\KACHEL.DAT             Rekord, Sterne, angefangenes Spiel
+GEOS.INI  [Kachelkater]         Optionen
+
+2026 (c) by Mîllerjaner - Johannes Mîller, Syhra

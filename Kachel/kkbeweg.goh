@@ -1,0 +1,386 @@
+/***********************************************************************
+ *
+ *  PROJEKT:   Kachelkater 1.0 fuer FreeGEOS
+ *  DATEI:     kkbeweg.goh  -  alles, was lebt und fliegt
+ *
+ *  Kater, Maus, Flammen, Schnee, Bilder auf dem Weg zur Schiefertafel,
+ *  aufsteigende Punkte, Sterne, Splitter, Konfetti und Staub. Alles hier
+ *  rechnet in Bildpunkten (meist 1/16) und zeichnet nichts.
+ *
+ ***********************************************************************/
+
+#pragma code_seg("MoveCode")
+
+/* Verlauf t / dur von 0 bis 256, mit sanftem Anfang und Ende */
+static sword
+Ease(sword t, sword dur)
+{
+    if (t >= dur) return 256;
+    return 128 - (Cos((word) ((dword) 32768L * (word) t / (word) dur)) >> 7);
+}
+#define MIX(a, b, k)    ((a) + (sword) ((sdword) ((b) - (a)) * (k) >> 8))
+
+/***********************************************************************
+ *              Sterne, Splitter, Staub, Punkte
+ ***********************************************************************/
+
+/* Alle sind feste Felder mit Ringzeiger: Neue ueberschreiben die aeltesten,
+ * statt Speicher zu fordern. Ein Effekt kann so nie fehlschlagen. */
+
+/* Ein Stern bei x, y (Bildpunkte) */
+static void
+Sparkle(sword x, sword y)
+{
+    static word next;
+    Star *s = &stars[next];
+
+    if (++next == NUM_STARS) next = 0;
+    s->on = TRUE;
+    s->t = 9 + Rnd(6);
+    s->x = FIX(x);
+    s->y = FIX(y);
+    s->vx = (sword) Rnd(FIX(Z(4))) - FIX(Z(2));
+    s->vy = (sword) Rnd(FIX(Z(4))) - FIX(Z(3));
+}
+
+/* Ein Splitter oder Schnipsel */
+static void
+Shard(sword x, sword y, byte col, byte heavy, sword speed)
+{
+    static word next;
+    Bit *c = &bits[next];
+
+    if (++next == NUM_BITS) next = 0;
+    c->on = TRUE;
+    c->col = col;
+    c->heavy = heavy;
+    c->x = FIX(x);
+    c->y = FIX(y);
+    c->vx = (sword) Rnd(FIX(Z(speed * 2))) - FIX(Z(speed));
+    c->vy = -(sword) Rnd(FIX(Z(speed + 2)));
+    c->turn = Rnd(60000U);
+    c->spin = 1500 + Rnd(5000);
+}
+
+/* n bunte Schnipsel bei x, y */
+static void
+Confetti(sword x, sword y, word n, sword speed)
+{
+    while (n--) Shard(x, y, (byte) COL(CR_RED + Rnd(NUM_COLORS), 9), FALSE, speed);
+}
+
+static void
+Dust(sword x, sword y)
+{
+    static word next;
+    Puff *u = &puffs[next];
+
+    if (++next == NUM_PUFFS) next = 0;
+    u->on = TRUE;
+    u->t = 0;
+    u->x = x;
+    u->y = y;
+}
+
+/* Punktzahl v steigt bei x, y auf */
+static void
+FloatUp(word v, sword x, sword y)
+{
+    static word next;
+    Float *f = &floats[next];
+
+    if (++next == NUM_FLOATS) next = 0;
+    if (x < Z(34)) x = Z(34);
+    f->on = TRUE;
+    f->val = v;
+    f->t = 0;
+    f->x = x;
+    f->y = y;
+}
+
+/* Bild mot fliegt von x, y zur Schiefertafel, nach wait Schritten.
+ * RUECKGABE: FALSE = kein Platz, dann zaehlt es ohne Flug */
+static Boolean
+SendMot(byte mot, sword x, sword y, word wait)
+{
+    Flyer *g;
+
+    for (g = flyers; g < flyers + NUM_FLYERS && g->on; g++) ;
+    if (g == flyers + NUM_FLYERS) return FALSE;
+    g->on = TRUE;
+    g->mot = mot;
+    g->t = (word) (0 - wait);           /* zaehlt bis 0 hoch */
+    g->sx = g->x = x;
+    g->sy = g->y = y;
+    return TRUE;
+}
+
+/* Bild mot ist angekommen */
+static void
+CountMot(byte mot)
+{
+    word k;
+
+    for (k = 0; k < NUM_GOALS; k++) {
+        if (gm.mot[k] != mot) continue;
+        if (sGoalShown[k] > gm.goal[k]) sGoalShown[k]--;
+        Sparkle(GoalX(k), slate.t + Z(26));
+    }
+    sSlateNew = TRUE;
+}
+
+static void
+StepFlyers(void)
+{
+    Flyer *g;
+    sword  k, x, y;
+    word   i;
+
+    for (g = flyers; g < flyers + NUM_FLYERS; g++) {
+        if (!g->on) continue;
+        g->t++;
+        if (g->t >= 1000) continue;             /* wartet noch */
+        if (g->t >= FLY_STEPS) {
+            g->on = FALSE;
+            CountMot(g->mot);
+            SndSoft(SND_GOAL);
+            continue;
+        }
+        x = (slate.l + slate.r) / 2;
+        for (i = 0; i < NUM_GOALS; i++) if (gm.mot[i] == g->mot) x = GoalX(i);
+        y = slate.t + Z(26);
+        k = Ease((sword) g->t, FLY_STEPS);
+        g->x = MIX(g->sx, x, k);
+        g->y = MIX(g->sy, y, k) - (sword) ((sdword) Z(40) * Sin((word) k * 128) >> 14);
+    }
+}
+
+/* Alle Teilchen einen Schritt */
+static void
+StepBits(void)
+{
+    Star  *s;
+    Bit   *c;
+    Puff  *u;
+    Float *f;
+
+    for (s = stars; s < stars + NUM_STARS; s++) {
+        if (!s->on) continue;
+        if (!--s->t) s->on = FALSE;
+        s->x += s->vx;
+        s->y += s->vy;
+        s->vy += Z(3);
+        s->size = (byte) (s->t > 8 ? 2 : s->t > 4 ? 1 : 0);
+    }
+    for (c = bits; c < bits + NUM_BITS; c++) {
+        if (!c->on) continue;
+        c->x += c->vx;
+        c->y += c->vy;
+        c->vy += Z(c->heavy ? 9 : 3);
+        if (!c->heavy && c->vy > FIX(Z(3))) c->vy = FIX(Z(3));
+        c->vx -= c->vx / 32;
+        c->turn += c->spin;
+        if (PIX(c->y) > H || c->x < 0 || PIX(c->x) > W - Z(8)) c->on = FALSE;
+    }
+    for (u = puffs; u < puffs + NUM_PUFFS; u++) {
+        if (u->on && ++u->t >= 12) u->on = FALSE;
+        if (u->on && u->t % 3 == 0) u->y -= Z(1);
+    }
+    for (f = floats; f < floats + NUM_FLOATS; f++) {
+        if (!f->on) continue;
+        if (++f->t >= FLOAT_STEPS) f->on = FALSE;
+        else if (f->t < 12) f->y -= Z(2);
+        else if (f->t & 1) f->y -= Z(1);
+    }
+}
+
+/***********************************************************************
+ *              Flammen, Schnee, Maus
+ ***********************************************************************/
+
+/* Je hoeher die Folge, desto mehr und wildere Flammen */
+static void
+StepFire(void)
+{
+    static const byte speed[4] = { 6, 5, 4, 3 };
+    word i;
+    byte want = (byte) (sMode == M_LOST ? 0 : gm.streak > 3 ? 3 : gm.streak);
+
+    if (sClock % speed[sHeat]) return;
+    if (sHeat != want) sHeat += (sHeat < want) ? 1 : -1;
+    for (i = 0; i < NUM_FLAMES; i++) {
+        /* ohne Folge nur die kleinen Bilder 0 und 2 */
+        flamePic[i] = (byte) (sHeat ? (flamePic[i] + 1 + Rnd(3)) & 3 : Rnd(2) * 2);
+    }
+    sFireNew = TRUE;
+    if (sHeat == 3 && Rnd(3) == 0) {            /* Funken */
+        Sparkle(fire.l + (sword) Rnd(fire.r - fire.l), fire.t + Z(8));
+    }
+}
+
+static void
+SetFlakes(void)
+{
+    word i;
+
+    for (i = 0; i < NUM_FLAKES; i++) {
+        flakes[i].x = FIX((sword) Rnd(pane.r - pane.l - Z(2)));
+        flakes[i].y = FIX((sword) Rnd(pane.b - pane.t - Z(2)));
+        flakes[i].v = (byte) Rnd(8);
+    }
+}
+
+static void
+StepSnow(void)
+{
+    word  i;
+    sword w = FIX(pane.r - pane.l - Z(2)), h = FIX(pane.b - pane.t - Z(2));
+
+    if (sClock % 3) return;
+    for (i = 0; i < NUM_FLAKES; i++) {
+        flakes[i].y += Z(10) + Z(flakes[i].v);
+        flakes[i].x += Sin((word) (sClock * 500 + i * 7000)) >> 11;
+        if (flakes[i].x < 0) flakes[i].x += w;
+        if (flakes[i].x >= w) flakes[i].x -= w;
+        if (flakes[i].y >= h) {
+            flakes[i].y = 0;
+            flakes[i].x = (sword) Rnd((word) w);
+        }
+    }
+    sSnowNew = TRUE;
+}
+
+static void
+MouseAway(void)
+{
+    if (mouse.on) mouse.moved = TRUE;
+    mouse.on = FALSE;
+    mouse.wait = 500 + Rnd(900);
+}
+
+static void
+StepMouse(void)
+{
+    byte pic;
+
+    if (!mouse.on) {
+        if (mouse.wait) {
+            mouse.wait--;
+            return;
+        }
+        if (sMode == M_TITLE) return;
+        mouse.on = mouse.moved = TRUE;
+        mouse.t = 0;
+        mouse.pic = 0;
+        return;
+    }
+    mouse.t++;
+    pic = (byte) (mouse.t > 10 && mouse.t < 120 && (mouse.t & 31) < 24);
+    if (pic != mouse.pic) mouse.moved = TRUE;
+    mouse.pic = pic;
+    if (mouse.t > 130) MouseAway();
+}
+
+/***********************************************************************
+ *              Der Kater
+ ***********************************************************************/
+
+/* Er sagt etwas; NullOptr = still */
+static void
+Say(optr text, word t)
+{
+    sBubText = text;
+    sBubT = t;
+    sBubNew = TRUE;
+}
+
+/* Stimmung MD_... fuer t Schritte, 0 = bis auf weiteres */
+static void
+Mood(byte mood, word t)
+{
+    cat.mood = mood;
+    cat.moodT = t;
+}
+
+static void
+SetCat(byte pic, sword x, sword y)
+{
+    if (cat.pic != pic || cat.x != x || cat.y != y) cat.moved = TRUE;
+    cat.pic = pic;
+    cat.x = x;
+    cat.y = y;
+}
+
+/* Er schaut dem Teil hinterher, blinzelt, wedelt mit dem Schwanz und zeigt
+ * seine Stimmung; beim Sprechen bewegt sich der Mund. */
+static void
+StepCat(void)
+{
+    static const byte hop[10] = { 3, 6, 8, 9, 9, 8, 6, 3, 0, 0 };
+    static const byte wag[8] = { 0, 1, 1, 0, 0, 2, 2, 0 };
+    byte  eye, mouth = 0, tail;
+    byte  pic = SP_SIT;
+    sword k = 0, x, y;
+
+    cat.t++;
+    if (cat.moodT && !--cat.moodT) cat.mood = MD_NONE;
+    /* wohin schaut er? */
+    x = sFocusX - cat.x;
+    y = sFocusY - (cat.y - Z(74));
+    eye = EY_FRONT;
+    if (x < -Z(50)) eye = EY_LEFT;
+    else if (x > Z(50)) eye = EY_RIGHT;
+    else if (y > Z(40)) eye = EY_DOWN;
+    else if (y < -Z(30)) eye = EY_UP;
+    if (sClock % 97 < 30 && held.mode == HM_NONE) eye = EY_FRONT;
+    if (mouse.on && mouse.t > 20) eye = EY_RIGHT;
+    if (sClock % 83 < 4) eye = EY_CLOSED;       /* blinzeln */
+    switch (cat.mood) {
+    case MD_HAPPY:
+        eye = EY_HAPPY;
+        mouth = 1;
+        break;
+    case MD_SAD:
+        eye = EY_SAD;
+        break;
+    case MD_CHEER:
+        eye = EY_HAPPY;
+        mouth = 1;
+        k = hop[cat.t % 10];
+        if (cat.t % 20 < 14) pic = SP_CHEER;
+        break;
+    case MD_SLEEP:
+        pic = SP_SLEEP;
+        k = -4;
+        if (cat.t % 90 == 0) Say(@StrZzz, 50);
+        break;
+    }
+    if (sBubText && sBubT > 20 && cat.mood != MD_SLEEP) mouth = (byte) ((sBubT >> 2) & 1);
+    if (eye != cat.eye || mouth != cat.mouth) cat.face = TRUE;
+    cat.eye = eye;
+    cat.mouth = mouth;
+    tail = wag[(sClock / (cat.mood == MD_CHEER ? 3 : 9)) & 7];
+    if (tail != cat.tail) cat.wag = TRUE;
+    cat.tail = tail;
+    SetCat(pic, catX, catY - Z(k));
+}
+
+/* Alles, was nicht zum Spiel selbst gehoert, einen Schritt weiter */
+static void
+StepAround(void)
+{
+    StepCat();
+    StepFire();
+    if (sOpts & OPT_GUESTS) {
+        StepSnow();
+        StepMouse();
+    }
+    StepFlyers();
+    StepBits();
+    if (sBubText && !--sBubT) {
+        sBubText = NullOptr;
+        sBubNew = TRUE;
+    }
+}
+
+#pragma code_seg()

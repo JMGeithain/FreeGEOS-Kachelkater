@@ -1,0 +1,873 @@
+/***********************************************************************
+ *
+ *  PROJEKT:   Kachelkater 1.0 fuer FreeGEOS
+ *  DATEI:     kklogik.goh  -  Spielablauf und Eingaben
+ *
+ *  Step() rechnet 1/30 Sekunde weiter. Nichts hier zeichnet: Geaenderte
+ *  Teile der Leiste bekommen ein Bit in sHudDirty, alles andere findet
+ *  CheckThings (kkbild.goh) selbst heraus.
+ *
+ *  EIN ZUG
+ *      Take        Teil aus dem Regal in die Hand (held)
+ *      FindSpot    sucht laufend den naechsten passenden Platz (held.gx)
+ *      Drop        legt es dorthin oder schickt es zurueck ins Regal
+ *      PlacePiece  Regeln anwenden (PutPiece) und alles in Bewegung setzen
+ *
+ *  Das Feld (gm.cell) ist nach PutPiece sofort abgeraeumt; auf dem Bild
+ *  verschwinden die Kacheln erst nach und nach (popT, popKind).
+ *
+ ***********************************************************************/
+
+#pragma code_seg("LogicCode")
+
+/***********************************************************************
+ *              Auskuenfte
+ ***********************************************************************/
+
+/* Darf der Spieler gerade etwas tun? */
+static Boolean
+CanPlay(void)
+{
+    return sMode == M_GAME && !sPanel;
+}
+
+static Boolean
+CanButton(word n)
+{
+    if (sPanel || sMode == M_TITLE) return FALSE;
+    switch (n) {
+    case BTN_UNDO:  return sCanUndo && sMode != M_WON;
+    case BTN_TIP:   return CanPlay();
+    }
+    return TRUE;
+}
+
+/* Text fuer die Leiste */
+static void
+SetMsg(optr text, Boolean loud)
+{
+    if (text == sMsg && loud == sMsgLoud) return;
+    sMsg = text;
+    sMsgLoud = loud;
+    sHudDirty |= HUD_ALL;
+}
+
+/***********************************************************************
+ *              SetPanel
+ ***********************************************************************
+ * ZWECK:       Tafel PN_... zeigen oder (PN_NONE) wegnehmen. Die Lage wird
+ *              auf acht Punkte gerundet, weil Compose mit 16 Farben nur
+ *              ganze Bytes zeichnen kann.
+ ***********************************************************************/
+static void
+SetPanel(byte kind)
+{
+    static const word size[5][2] = {
+        { 0, 0 }, { 264, 140 }, { 24 + LV_COLS * LV_W - 3, 38 + LV_ROWS * LV_H },
+        { 264, 142 }, { 264, 128 }
+    };
+    Box  *b = &solid[SOLID_PANEL];
+    sword m = brdX + 4 * CS;
+
+    if (sPanel) Dirty(b);               /* unter der alten neu malen */
+    sPanel = kind;
+    sPanelSel = 0;
+    if (kind) {
+        b->l = (m - Z(size[kind][0]) / 2) & ~7;
+        if (b->l < 0) b->l = 0;
+        b->r = (b->l + Z(size[kind][0]) + 7) & ~7;
+        b->t = brdY + 4 * CS - Z(size[kind][1]) / 2;
+        b->b = b->t + Z(size[kind][1]);
+    }
+    sPanelNew = TRUE;
+    sHudDirty |= HUD_ALL;
+}
+
+/***********************************************************************
+ *              Layout
+ ***********************************************************************
+ * ZWECK:       Alles nach der Fenstergroesse W x H einteilen: Massstab,
+ *              links der Ofen, rechts Schiefertafel, Fenster, Regal, Kater
+ *              und Knoepfe. Bewegliches springt dabei an sein Ziel.
+ * AUFGERUFEN:  TakeSize
+ ***********************************************************************/
+static void
+Layout(void)
+{
+    static const byte scales[4] = { 8, 11, 14, 17 };
+    word  i;
+    sword rx, ex;
+    byte  p;
+    Box  *b;
+
+    sLaidW = W;
+    sLaidH = H;
+    for (szi = 3; ; szi--) {            /* der groesste Massstab, der passt */
+        sz = scales[szi];
+        if (!szi || (Z(MIN_W) <= W && Z(MIN_H) <= H)) break;
+    }
+    hudH = Z(20);
+    ex = H - Z(MIN_H);                  /* so viel Hoehe ist uebrig */
+    floorY = H - Z(58) - ex / 4;
+
+    /* links der Ofen */
+    oven.l = (W - Z(268 + 14 + 266)) / 3;
+    if (oven.l < Z(8)) oven.l = Z(8);
+    oven.r = oven.l + Z(28) + 8 * CS;
+    oven.b = H - Z(6) - ex / 5;
+    oven.t = oven.b - Z(84) - 8 * CS;
+    brdX = oven.l + Z(14);
+    brdY = oven.t + Z(20);
+    fire.l = oven.l + Z(74);
+    fire.r = oven.r - Z(74);
+    fire.b = oven.b - Z(12);
+    fire.t = fire.b - Z(36);
+
+    /* rechts, 264 Einheiten breit in der Mitte des uebrigen Platzes */
+    rx = oven.r + Z(6) + (W - oven.r - Z(6) - Z(264)) / 2;
+    SetBox(&slate, rx, hudH + Z(12) + ex / 4, rx + Z(124), hudH + Z(94) + ex / 4);
+    SetBox(&pane, rx + Z(154), hudH + Z(12) + ex / 4, rx + Z(248), hudH + Z(86) + ex / 4);
+    trayX = rx + Z(44);
+    trayDX = Z(88);
+    trayY = hudH + Z(150) + ex / 2;
+    catX = rx + Z(56);
+    catY = H - Z(16) - ex / 6;
+    holeX = rx + Z(244);
+    bubL = rx + Z(112);
+    bubR = rx + Z(264);
+    bubT = catY - Z(98);
+    bubB = bubT + Z(22);
+    for (i = 0; i < NUM_BTN; i++) {
+        b = &solid[i];
+        b->l = (rx + Z(122) + (sword) (i & 1) * Z(72) + 7) & ~7;
+        b->r = (b->l + Z(68)) & ~7;
+        b->t = H - Z((i & 2) ? 25 : 48);
+        b->b = b->t + Z(20);
+    }
+
+    SetFlakes();
+    for (i = 0; i < NUM_FLYERS; i++) {
+        if (flyers[i].on) {
+            flyers[i].on = FALSE;
+            CountMot(flyers[i].mot);
+        }
+        flyers[i].shown.on = FALSE;
+    }
+    for (i = 0; i < NUM_BITS; i++) bits[i].on = bits[i].shown.on = FALSE;
+    for (i = 0; i < NUM_STARS; i++) stars[i].on = stars[i].shown.on = FALSE;
+    for (i = 0; i < NUM_PUFFS; i++) puffs[i].on = puffs[i].shown.on = FALSE;
+    for (i = 0; i < NUM_FLOATS; i++) floats[i].on = floats[i].shown.on = FALSE;
+    held.mode = HM_NONE;
+    held.shown.on = sBubShown.on = FALSE;
+    cat.pic = SP_SIT;
+    cat.x = catX;
+    cat.y = catY;
+    cat.shown.on = TRUE;                /* steht gleich so auf dem Bild */
+    CatBox(&cat.shown.box);
+    if (sBubText) sBubNew = TRUE;
+    p = sPanel;
+    sPanel = PN_NONE;
+    if (p) SetPanel(p);
+    sFull = TRUE;
+}
+
+/***********************************************************************
+ *              Spiele beginnen und wechseln
+ ***********************************************************************/
+
+static void
+Greeting(void)
+{
+    static const optr texts[4] = { @StrLos1, @StrLos2, @StrLos3, @StrLos4 };
+
+    Say(texts[Rnd(4)], 60);
+    Mood(MD_HAPPY, 50);
+}
+
+/* Anzeige an gm anpassen: nichts bewegt sich mehr, die Teile im Regal
+ * wachsen eins nach dem anderen */
+static void
+ShowGame(Boolean grow)
+{
+    word i;
+
+    memset(popT, 0, sizeof(popT));
+    memset(landT, 0, sizeof(landT));
+    for (i = 0; i < NUM_TRAY; i++) trayT[i] = (byte) (grow ? GROW_STEPS + i * 4 : 0);
+    for (i = 0; i < NUM_FLYERS; i++) flyers[i].on = FALSE;
+    for (i = 0; i < NUM_GOALS; i++) sGoalShown[i] = gm.goal[i];
+    sScoreShown = gm.score;
+    held.mode = HM_NONE;
+    sTipT = 0;
+    sMode = M_GAME;
+    sEndT = 0;
+    if (sPanel) SetPanel(PN_NONE);
+    SetMsg(gm.level ? @StrMsgSammle : @StrMsgNimm, FALSE);
+    sHudDirty |= HUD_ALL;
+    sFull = TRUE;
+}
+
+/* Laeuft gerade ein Endlos-Spiel, dann aufheben, damit es nach einer
+ * Aufgabe (oder beim naechsten Start) weitergehen kann */
+static void
+KeepEndless(void)
+{
+    if (gm.level) return;
+    sSave.running = (byte) (sMode != M_LOST);
+    sSave.endless = gm;
+}
+
+/* Aufgabe oder (level = 0) neues Endlos-Spiel beginnen */
+static void
+Begin(word level)
+{
+    if (level) KeepEndless();
+    NewGame(level);
+    sSave.level = level;
+    sCanUndo = FALSE;
+    sRecord = FALSE;
+    ShowGame(TRUE);
+    Greeting();
+}
+
+/* Zum Endlos-Spiel, das angefangene geht weiter */
+static void
+GoEndless(void)
+{
+    if (!gm.level && sMode != M_LOST) {         /* liegt schon auf dem Ofen */
+        ShowGame(FALSE);
+        Greeting();
+        return;
+    }
+    if (gm.level && sSave.running) {
+        gm = sSave.endless;
+        sSave.level = 0;
+        sCanUndo = FALSE;
+        sRecord = FALSE;
+        ShowGame(TRUE);
+        Greeting();
+        return;
+    }
+    Begin(0);
+}
+
+static void
+Restart(void)
+{
+    if (sMode == M_TITLE) return;
+    Begin(gm.level);
+    Snd(SND_UNDO);
+}
+
+static void
+OpenLevels(void)
+{
+    held.mode = HM_NONE;
+    sPick = gm.level ? gm.level - 1 : 0;
+    if (!gm.level) for (sPick = 0; sPick < LastOpen() && sSave.stars[sPick]; sPick++) ;
+    SetPanel(PN_LEVELS);
+}
+
+/* Auswahl schliessen, ohne etwas zu waehlen */
+static void
+CloseLevels(void)
+{
+    SetPanel(sMode == M_TITLE ? PN_TITLE : sMode == M_LOST ? PN_LOST :
+             sMode == M_WON ? PN_WIN : PN_NONE);
+}
+
+/***********************************************************************
+ *              Legen
+ ***********************************************************************/
+
+/***********************************************************************
+ *              FindSpot
+ ***********************************************************************
+ * ZWECK:       Wohin faellt das Teil in der Hand? Gesucht wird der naechste
+ *              Platz, an dem es passt, hoechstens eine Kachel daneben.
+ * VERAENDERT:  held.gx, held.gy; gx = -1, wenn es nirgends passt
+ ***********************************************************************/
+static void
+FindSpot(void)
+{
+    const Shape *s = &shapes[gm.tray[held.slot].shape];
+    sword x, y, gx, gy, i, j, dx, dy, d, best = CS;
+    Mask  m, mot;
+
+    held.gx = -1;
+    if (held.keys) {
+        GetMask(&m, &mot);
+        if (Fits(&m, gm.tray[held.slot].shape, (word) held.kx, (word) held.ky)) {
+            held.gx = held.kx;
+            held.gy = held.ky;
+        }
+        return;
+    }
+    /* Ecke des Teils in voller Groesse, bezogen auf das Feld */
+    x = PIX(held.cx) - (sword) s->w * CS / 2 - brdX;
+    y = PIX(held.cy) - (sword) s->h * CS / 2 - brdY;
+    if (x < -CS || y < -CS || x > 8 * CS || y > 8 * CS) return;
+    GetMask(&m, &mot);
+    gx = (x + CS) / CS - 1;                     /* abgerundet, auch unter 0 */
+    gy = (y + CS) / CS - 1;
+    for (j = gy; j <= gy + 1; j++) {
+        for (i = gx; i <= gx + 1; i++) {
+            if (i < 0 || j < 0) continue;
+            dx = x - i * CS;
+            dy = y - j * CS;
+            if (dx < 0) dx = -dx;
+            if (dy < 0) dy = -dy;
+            d = (dx > dy) ? dx + dy / 2 : dy + dx / 2;
+            if (d >= best || !Fits(&m, gm.tray[held.slot].shape, (word) i, (word) j)) continue;
+            best = d;
+            held.gx = i;
+            held.gy = j;
+        }
+    }
+}
+
+/* Teil slot in die Hand nehmen; x, y = Zeiger */
+static void
+Take(word slot, sword x, sword y, Boolean keys)
+{
+    held.mode = HM_DRAG;
+    held.slot = (byte) slot;
+    held.stick = FALSE;
+    held.keys = keys;
+    held.t = 0;
+    held.size = TS;
+    held.cx = FIX(x);
+    held.cy = FIX(y);
+    held.px = x;
+    held.py = y;
+    held.gx = -1;
+    sTipT = 0;
+    Snd(SND_PICK);
+    SetMsg(@StrMsgLeg, FALSE);
+}
+
+/* Teil gleitet zurueck ins Regal */
+static void
+GoBack(void)
+{
+    if (held.mode != HM_DRAG) return;
+    held.mode = HM_BACK;
+    held.t = 0;
+    held.sx = held.cx;
+    held.sy = held.cy;
+    held.ssize = held.size;
+    held.gx = -1;
+    Snd(SND_BACK);
+    SetMsg(gm.level ? @StrMsgSammle : @StrMsgNimm, FALSE);
+}
+
+/* Aufgabe geschafft */
+static void
+Win(void)
+{
+    word i, par = parTab[gm.level - 1];
+
+    sMode = M_WON;
+    sEndT = 0;
+    sStarsNow = 1;
+    if (gm.pieces <= par + par / 2) sStarsNow = 2;
+    if (gm.pieces <= par && !gm.helped) sStarsNow = 3;
+    if (sStarsNow > sSave.stars[gm.level - 1]) sSave.stars[gm.level - 1] = sStarsNow;
+    sCanUndo = FALSE;
+    /* was noch liegt, verschwindet in einer Welle von unten */
+    for (i = 0; i < 64; i++) {
+        if (!gm.cell[i]) continue;
+        popKind[i] = gm.cell[i];
+        popT[i] = (byte) (POP_STEPS + 10 + (7 - (i >> 3)) * 2 + (i & 7));
+        gm.cell[i] = 0;
+    }
+    for (i = 0; i < NUM_TRAY; i++) gm.tray[i].on = FALSE;
+    Snd(SND_WIN);
+    Mood(MD_CHEER, 240);
+    Say(@StrHurra, 90);
+    SetMsg(@StrMsgFertig, TRUE);
+}
+
+/* Kein Teil passt mehr */
+static void
+Lose(void)
+{
+    sMode = M_LOST;
+    sEndT = 0;
+    Snd(SND_LOST);
+    Mood(MD_SAD, 0);
+    Say(@StrAus, 90);
+    SetMsg(@StrMsgAus, TRUE);
+    sHudDirty |= HUD_ALL;
+}
+
+/***********************************************************************
+ *              PlacePiece
+ ***********************************************************************
+ * ZWECK:       Teil aus dem Regal legen und zeigen, was daraus wird:
+ *              Staub, verschwindende Reihen, fliegende Bilder, Punkte, Lob;
+ *              danach neue Teile, Sieg oder Ende.
+ * PARAMETER:   slot    Platz im Regal
+ *              x, y    linke obere Ecke im Feld; muss passen
+ ***********************************************************************/
+static void
+PlacePiece(word slot, word x, word y)
+{
+    static const optr praise[4] = { @StrReihe1, @StrReihe2, @StrReihe3, @StrReihe4 };
+    const Shape *s = &shapes[gm.tray[slot].shape];
+    word  i, n, dx, dy, k, wait = 0;
+    sword px, py, mx, my;
+    byte  before[64];
+    Mask  m, mot;
+
+    sUndo = gm;
+    sCanUndo = TRUE;
+    memcpy(before, gm.cell, sizeof(before));
+    PutPiece(slot, x, y);
+    held.mode = HM_NONE;
+    sTipT = 0;
+    sIdle = 0;
+
+    mx = brdX + (sword) x * CS + (sword) s->w * CS / 2;     /* Mitte */
+    my = brdY + (sword) y * CS + (sword) s->h * CS / 2;
+    for (n = 0; n < 64; n++) {
+        if (gm.cell[n] && !before[n]) landT[n] = LAND_STEPS;
+        if (!res.was[n]) continue;
+        /* Welle: je weiter weg vom Teil, desto spaeter */
+        dx = ((n & 7) > x) ? (n & 7) - x : x - (n & 7);
+        dy = ((n >> 3) > y) ? (n >> 3) - y : y - (n >> 3);
+        k = dx + dy;
+        popKind[n] = res.was[n];
+        popT[n] = (byte) (POP_STEPS + k);
+        if (res.was[n] < KIND_MOT || !gm.level) continue;
+        px = brdX + (sword) (n & 7) * CS + CS / 2;
+        py = brdY + (sword) (n >> 3) * CS + CS / 2;
+        if (!SendMot((byte) (res.was[n] - KIND_MOT), px, py, k + 2 + wait)) {
+            CountMot((byte) (res.was[n] - KIND_MOT));
+        }
+        wait += 2;
+    }
+    if (res.lines) {
+        n = res.lines + gm.streak - 2;
+        Snd(SND_LINE + (n > 3 ? 3 : n));
+        FloatUp(res.points, mx, my - Z(10));
+        Mood(res.lines > 1 || gm.streak > 2 ? MD_CHEER : MD_HAPPY, 45);
+        if (res.empty) {
+            Say(@StrLeer, 70);
+            Confetti(brdX + 4 * CS, brdY + 2 * CS, 24, 7);
+        } else if (gm.streak > 3 && res.lines == 1) Say(@StrSerie, 50);
+        else Say(praise[res.lines > 4 ? 3 : res.lines - 1], 45);
+    } else {
+        Snd(SND_PLACE);
+        Dust(brdX + (sword) x * CS, my + (sword) s->h * CS / 2);
+        Dust(brdX + (sword) (x + s->w) * CS, my + (sword) s->h * CS / 2);
+    }
+    if (!gm.level && gm.score > sSave.best) {
+        if (sSave.best && !sRecord) Confetti((slate.l + slate.r) / 2, slate.t + Z(30), 14, 5);
+        sRecord = TRUE;
+        sSave.best = gm.score;
+    }
+    sSlateNew = TRUE;
+    sHudDirty |= HUD_ALL;
+    SetMsg(gm.level ? @StrMsgSammle : @StrMsgNimm, FALSE);
+
+    if (GoalsDone()) {
+        Win();
+        return;
+    }
+    if (TrayEmpty()) {
+        MakeTray();
+        for (i = 0; i < NUM_TRAY; i++) trayT[i] = (byte) (GROW_STEPS + 6 + i * 4);
+    }
+    if (!AnyMove()) {
+        Lose();
+        return;
+    }
+    /* wird es eng? Nur sagen, wenn gerade keine Reihe gefallen ist */
+    GetMask(&m, &mot);
+    for (i = n = 0; i < 8; i++) n += POP8(m.r[i]);
+    if (n > 44 && !res.lines) {
+        SetMsg(@StrMsgEng, TRUE);
+        if (n > 50) {
+            Mood(MD_SAD, 50);
+            Say(@StrEng, 50);
+        }
+    }
+}
+
+/* Teil in der Hand fallen lassen */
+static void
+Drop(void)
+{
+    if (held.mode != HM_DRAG) return;
+    FindSpot();
+    if (held.gx >= 0) {
+        PlacePiece(held.slot, (word) held.gx, (word) held.gy);
+        return;
+    }
+    if (PIX(held.cx) > brdX && PIX(held.cx) < brdX + 8 * CS && PIX(held.cy) > brdY) {
+        Snd(SND_NO);
+        Say(@StrPasstNicht, 45);
+    }
+    if (held.keys) return;                      /* bleibt in der Hand */
+    GoBack();
+}
+
+/* Teil in der Hand einen Schritt weiter */
+static void
+StepHeld(void)
+{
+    sword k, x, y, size;
+    const Shape *s;
+
+    if (held.mode == HM_NONE) return;
+    s = &shapes[gm.tray[held.slot].shape];
+    held.t++;
+    if (held.mode == HM_BACK) {
+        x = trayX + (sword) held.slot * trayDX;
+        y = trayY + Z(39) - (sword) s->h * TS / 2;
+        k = Ease((sword) held.t, BACK_STEPS);
+        held.cx = MIX(held.sx, FIX(x), k);
+        held.cy = MIX(held.sy, FIX(y), k);
+        held.size = MIX(held.ssize, TS, k);
+        if (held.t >= BACK_STEPS) held.mode = HM_NONE;
+        return;
+    }
+    size = TS + (sword) ((sdword) (CS - TS) * Ease((sword) held.t, LIFT_STEPS) >> 8);
+    held.size = size;
+    if (held.keys) {                            /* gleitet zum Platz */
+        x = brdX + held.kx * CS + (sword) s->w * CS / 2;
+        y = brdY + held.ky * CS + (sword) s->h * CS / 2;
+        held.cx += (FIX(x) - held.cx) / 2;
+        held.cy += (FIX(y) - held.cy) / 2;
+    }
+    sFocusX = PIX(held.cx);
+    sFocusY = PIX(held.cy);
+    FindSpot();
+}
+
+/***********************************************************************
+ *              Zuruecknehmen und Tipp
+ ***********************************************************************/
+
+static void
+TryUndo(void)
+{
+    if (!sCanUndo || sMode == M_WON || sMode == M_TITLE) return;
+    gm = sUndo;
+    sCanUndo = FALSE;
+    ShowGame(FALSE);
+    Mood(MD_NONE, 0);
+    Snd(SND_UNDO);
+    Say(@StrNochmal, 45);
+}
+
+static void
+TryTip(void)
+{
+    if (!CanPlay()) return;
+    held.mode = HM_NONE;
+    if (!FindTip()) return;
+    gm.helped = TRUE;
+    sTipSlot = tipSlot;
+    sTipX = tipX;
+    sTipY = tipY;
+    sTipT = 150;
+    Snd(SND_TIP);
+    Say(@StrVielleicht, 60);
+    SetMsg(@StrMsgTipp, FALSE);
+}
+
+/***********************************************************************
+ *              Knoepfe, Tafel, Maus, Tasten
+ ***********************************************************************/
+
+/* Knopf n auf der Tafel, oder Leertaste und Eingabe */
+static void
+PanelOK(word n)
+{
+    switch (sPanel) {
+    case PN_TITLE:
+        if (n) OpenLevels();
+        else GoEndless();
+        break;
+    case PN_LEVELS:
+        if (sPick <= LastOpen()) Begin(sPick + 1);
+        else Snd(SND_NO);
+        break;
+    case PN_WIN:
+        if (n || gm.level >= NUM_LEVELS) OpenLevels();
+        else Begin(gm.level + 1);
+        break;
+    case PN_LOST:
+        if (n) OpenLevels();
+        else Begin(gm.level);
+        break;
+    }
+}
+
+static void
+PressButton(word n)
+{
+    if (!CanButton(n)) return;
+    switch (n) {
+    case BTN_UNDO:   TryUndo(); break;
+    case BTN_TIP:    TryTip(); break;
+    case BTN_NEW:    Restart(); break;
+    case BTN_LEVELS: OpenLevels(); break;
+    }
+}
+
+#define INSIDE(box, px, py) \
+    ((px) >= (box)->l && (px) < (box)->r && (py) >= (box)->t && (py) < (box)->b)
+
+/* Zeiger bewegt */
+static void
+PointAt(sword x, sword y)
+{
+    if (x < 0) x = 0;                   /* beim Ziehen auch ausserhalb */
+    if (y < 0) y = 0;
+    if (x > W) x = W;
+    if (y > H) y = H;
+    sFocusX = x;
+    sFocusY = y;
+    sIdle = 0;
+    if (held.mode == HM_DRAG && !held.keys) {
+        held.cx = FIX(x);
+        held.cy = FIX(y);
+    }
+}
+
+/***********************************************************************
+ *              ClickAt
+ ***********************************************************************
+ * ZWECK:       Maustaste gedrueckt. Bedeutung in fester Reihenfolge: Tafel,
+ *              Teil in der Hand, Knoepfe, Regal, Kater, Maus.
+ ***********************************************************************/
+static void
+ClickAt(sword x, sword y)
+{
+    word i;
+    Box  b;
+
+    if (held.mode == HM_DRAG && held.keys) held.keys = FALSE;
+    PointAt(x, y);
+    if (sPanel) {
+        if (sPanel == PN_LEVELS) {
+            for (i = 0; i < NUM_LEVELS; i++) {
+                LevelBox(i, &b);
+                if (INSIDE(&b, x, y)) {
+                    sPick = i;
+                    sPanelNew = TRUE;
+                    PanelOK(0);
+                    return;
+                }
+            }
+            if (!INSIDE(&solid[SOLID_PANEL], x, y)) CloseLevels();
+            return;
+        }
+        for (i = 0; i < 2; i++) {
+            PanelButton(i, &b);
+            if (INSIDE(&b, x, y)) {
+                PanelOK(i);
+                return;
+            }
+        }
+        return;
+    }
+    if (held.mode == HM_DRAG) {                 /* klebte am Zeiger */
+        Drop();
+        return;
+    }
+    for (i = 0; i < NUM_BTN; i++) {
+        if (INSIDE(&solid[i], x, y)) {
+            if (!CanButton(i)) return;
+            sBtnDown = i + 1;
+            sHudDirty |= HUD_BUTTON;
+            return;
+        }
+    }
+    for (i = 0; i < NUM_TRAY; i++) {
+        TrayBox(i, &b);
+        if (!INSIDE(&b, x, y)) continue;
+        if (CanPlay() && held.mode == HM_NONE && gm.tray[i].on && !trayT[i]) Take(i, x, y, FALSE);
+        return;
+    }
+    CatBox(&b);
+    if (INSIDE(&b, x, y)) {                     /* er mag das */
+        Mood(MD_HAPPY, 50);
+        Say(@StrSchnurr, 50);
+        Snd(SND_PURR);
+        return;
+    }
+    SpriteBox(SP_NICHE, holeX, floorY, &b);
+    if (mouse.on && INSIDE(&b, x, y)) {
+        MouseAway();
+        Snd(SND_MOUSE);
+        Say(@StrMaus, 45);
+    }
+}
+
+/* Maustaste losgelassen */
+static void
+ReleaseAt(sword x, sword y)
+{
+    word  i;
+    sword dx, dy;
+
+    if (sBtnDown) {
+        i = sBtnDown - 1;
+        sBtnDown = 0;
+        sHudDirty |= HUD_BUTTON;
+        if (INSIDE(&solid[i], x, y)) PressButton(i);
+        return;
+    }
+    if (held.mode != HM_DRAG || held.keys) return;
+    PointAt(x, y);
+    dx = x - held.px;
+    dy = y - held.py;
+    if (dx < 0) dx = -dx;
+    if (dy < 0) dy = -dy;
+    if (!held.stick && dx < Z(5) && dy < Z(5)) {
+        held.stick = TRUE;                      /* nur angeklickt: es klebt am */
+        return;                                 /* Zeiger bis zum naechsten Klick */
+    }
+    Drop();
+}
+
+/* Naechstes Teil mit der Tastatur nehmen; slot = NUM_TRAY: das folgende */
+static void
+KeyTake(word slot)
+{
+    word  i, from = 0;
+    sword x, y;
+    const Shape *s;
+
+    if (!CanPlay()) return;
+    if (slot == NUM_TRAY) {
+        if (held.mode == HM_DRAG) from = held.slot + 1;
+        for (i = 0; i < NUM_TRAY; i++) {
+            slot = (from + i) % NUM_TRAY;
+            if (gm.tray[slot].on) break;
+        }
+    }
+    if (!gm.tray[slot].on) return;
+    s = &shapes[gm.tray[slot].shape];
+    x = trayX + (sword) slot * trayDX;
+    y = trayY;
+    Take(slot, x, y, TRUE);
+    held.kx = (8 - s->w) / 2;
+    held.ky = (8 - s->h) / 2;
+}
+
+/* Pfeiltasten */
+static void
+MoveCursor(sword dx, sword dy)
+{
+    sword n;
+    const Shape *s;
+
+    if (sPanel == PN_LEVELS) {
+        n = (sword) sPick + dx + dy * LV_COLS;
+        if (n >= 0 && n < NUM_LEVELS) sPick = (word) n;
+        sPanelNew = TRUE;
+        return;
+    }
+    if (sPanel) {
+        if (dx) sPanelSel = (byte) (dx > 0);
+        sPanelNew = TRUE;
+        return;
+    }
+    if (!CanPlay()) return;
+    if (held.mode != HM_DRAG) {
+        KeyTake(NUM_TRAY);
+        return;
+    }
+    s = &shapes[gm.tray[held.slot].shape];
+    if (!held.keys) {                           /* von der Maus uebernehmen */
+        held.keys = TRUE;
+        held.kx = (8 - s->w) / 2;
+        held.ky = (8 - s->h) / 2;
+    }
+    held.kx += dx;
+    held.ky += dy;
+    if (held.kx < 0) held.kx = 0;
+    if (held.ky < 0) held.ky = 0;
+    if (held.kx > 8 - (sword) s->w) held.kx = 8 - s->w;
+    if (held.ky > 8 - (sword) s->h) held.ky = 8 - s->h;
+}
+
+/* Leertaste oder Eingabe */
+static void
+PressOK(void)
+{
+    if (sPanel) PanelOK(sPanelSel);
+    else if (held.mode == HM_DRAG) Drop();
+    else KeyTake(NUM_TRAY);
+}
+
+/***********************************************************************
+ *              Step
+ ***********************************************************************
+ * ZWECK:       Ein Schritt (1/30 Sekunde) fuer das ganze Spiel.
+ * AUFGERUFEN:  MSG_KKF_TICK
+ ***********************************************************************/
+static void
+Step(void)
+{
+    word  i;
+    sword x, y;
+    byte  col;
+
+    sClock++;
+    if (sQuiet) sQuiet--;
+    if (sTipT && !--sTipT) SetMsg(gm.level ? @StrMsgSammle : @StrMsgNimm, FALSE);
+
+    /* verschwindende und eben gelegte Kacheln */
+    for (i = 0; i < 64; i++) {
+        if (landT[i]) landT[i]--;
+        if (!popT[i]) continue;
+        popT[i]--;
+        if (popT[i] != POP_STEPS - 3) continue; /* jetzt zerspringt sie */
+        x = brdX + (sword) (i & 7) * CS + CS / 2;
+        y = brdY + (sword) (i >> 3) * CS + CS / 2;
+        col = (byte) (popKind[i] >= KIND_MOT ? COL(CR_CREAM, 11) : COL(CR_RED + popKind[i] - 1, 9));
+        Shard(x, y, col, TRUE, 4);
+        if (i & 1) Shard(x, y, col + 3, TRUE, 4);
+        else Sparkle(x, y);
+    }
+    for (i = 0; i < NUM_TRAY; i++) if (trayT[i]) trayT[i]--;
+
+    /* Punkte auf der Schiefertafel laufen hoch */
+    if (sScoreShown != gm.score) {
+        if (sScoreShown > gm.score) sScoreShown = gm.score;
+        else sScoreShown += (gm.score - sScoreShown + 5) / 6;
+        sSlateNew = TRUE;
+    }
+    StepHeld();
+
+    if (sMode == M_LOST || sMode == M_WON) {
+        if (sEndT < 30000) sEndT++;
+        if (sMode == M_WON) {
+            if (sEndT < 130 && sEndT % 18 == 1) {
+                Confetti(brdX + (sword) Rnd((word) (8 * CS)), brdY + Z(20), 9, 6);
+            }
+            if (sEndT == WIN_PANEL) SetPanel(PN_WIN);
+            if (sPanel == PN_WIN && sEndT < WIN_PANEL + 30 && sEndT > WIN_PANEL &&
+                (sEndT - WIN_PANEL) % 10 == 4) {                /* Sterne */
+                sPanelNew = TRUE;
+                if ((sEndT - WIN_PANEL) / 10 < sStarsNow) Snd(SND_STAR);
+            }
+        } else if (sEndT == LOST_PANEL) SetPanel(PN_LOST);
+    }
+
+    StepAround();
+    if (sMode == M_GAME && !sPanel && ++sIdle == SLEEP_AFTER) Mood(MD_SLEEP, 0);
+    if (cat.mood == MD_SLEEP && sIdle < SLEEP_AFTER) {          /* aufgewacht */
+        Mood(MD_NONE, 0);
+        Say(NullOptr, 0);
+    }
+    if (sIdle > 30000) sIdle = 30000;
+}
+
+#pragma code_seg()

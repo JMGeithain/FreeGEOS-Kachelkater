@@ -1,0 +1,578 @@
+/***********************************************************************
+ *
+ *  PROJEKT:   Kachelkater 1.0 fuer FreeGEOS
+ *  DATEI:     kkregel.goh  -  die Spielregeln, ohne Bild und Ton
+ *
+ *  FELD      64 Zellen (Game.cell), 0 = leer, sonst die Sorte der Kachel.
+ *            Zum Rechnen dient daneben Mask: ein Byte je Zeile, ein Bit je
+ *            belegter Zelle, Bit 0 ist links. Ob ein Teil passt und welche
+ *            Reihen voll sind, ist damit ein einfacher Vergleich.
+ *  TEILE     shapes[] beschreibt die Formen genauso, ein Byte je Zeile.
+ *  NACHSCHUB MakeTray sucht drei Teile aus, die sich in mindestens einer
+ *            Reihenfolge alle legen lassen. Wer verliert, hat also vorher
+ *            anders gelegt - unloesbar ist es nie.
+ *  TIPP      FindTip probiert alle Reihenfolgen und die besten Plaetze.
+ *
+ ***********************************************************************/
+
+#pragma code_seg("RuleCode")
+
+/***********************************************************************
+ *              Formen
+ ***********************************************************************/
+
+typedef struct {
+    byte    w, h;               /* Groesse */
+    byte    row[5];             /* Zeilen von oben, Bit 0 = links */
+    byte    n;                  /* Zahl der Kacheln */
+    byte    often;              /* so oft kommt es vor */
+} Shape;
+
+#define NUM_SHAPES  37
+#define MAX_CELLS   9           /* groesstes Teil: 3 x 3 */
+#define ONE         0           /* die einzelne Kachel */
+
+static const Shape shapes[NUM_SHAPES] = {
+    { 1, 1, { 1, 0, 0, 0, 0 }, 1, 2 },
+    /* Stangen */
+    { 2, 1, { 3, 0, 0, 0, 0 }, 2, 3 },     { 1, 2, { 1, 1, 0, 0, 0 }, 2, 3 },
+    { 3, 1, { 7, 0, 0, 0, 0 }, 3, 4 },     { 1, 3, { 1, 1, 1, 0, 0 }, 3, 4 },
+    { 4, 1, { 15, 0, 0, 0, 0 }, 4, 4 },    { 1, 4, { 1, 1, 1, 1, 0 }, 4, 4 },
+    { 5, 1, { 31, 0, 0, 0, 0 }, 5, 3 },    { 1, 5, { 1, 1, 1, 1, 1 }, 5, 3 },
+    /* Bloecke */
+    { 2, 2, { 3, 3, 0, 0, 0 }, 4, 6 },     { 3, 3, { 7, 7, 7, 0, 0 }, 9, 4 },
+    { 3, 2, { 7, 7, 0, 0, 0 }, 6, 3 },     { 2, 3, { 3, 3, 3, 0, 0 }, 6, 3 },
+    /* kleine Winkel */
+    { 2, 2, { 1, 3, 0, 0, 0 }, 3, 2 },     { 2, 2, { 2, 3, 0, 0, 0 }, 3, 2 },
+    { 2, 2, { 3, 1, 0, 0, 0 }, 3, 2 },     { 2, 2, { 3, 2, 0, 0, 0 }, 3, 2 },
+    /* L in allen Lagen */
+    { 2, 3, { 1, 1, 3, 0, 0 }, 4, 2 },     { 2, 3, { 2, 2, 3, 0, 0 }, 4, 2 },
+    { 2, 3, { 3, 1, 1, 0, 0 }, 4, 2 },     { 2, 3, { 3, 2, 2, 0, 0 }, 4, 2 },
+    { 3, 2, { 1, 7, 0, 0, 0 }, 4, 2 },     { 3, 2, { 4, 7, 0, 0, 0 }, 4, 2 },
+    { 3, 2, { 7, 1, 0, 0, 0 }, 4, 2 },     { 3, 2, { 7, 4, 0, 0, 0 }, 4, 2 },
+    /* T */
+    { 3, 2, { 2, 7, 0, 0, 0 }, 4, 2 },     { 3, 2, { 7, 2, 0, 0, 0 }, 4, 2 },
+    { 2, 3, { 1, 3, 1, 0, 0 }, 4, 2 },     { 2, 3, { 2, 3, 2, 0, 0 }, 4, 2 },
+    /* Stufen */
+    { 3, 2, { 6, 3, 0, 0, 0 }, 4, 1 },     { 3, 2, { 3, 6, 0, 0, 0 }, 4, 1 },
+    { 2, 3, { 1, 3, 2, 0, 0 }, 4, 1 },     { 2, 3, { 2, 3, 1, 0, 0 }, 4, 1 },
+    /* grosse Winkel */
+    { 3, 3, { 1, 1, 7, 0, 0 }, 5, 1 },     { 3, 3, { 4, 4, 7, 0, 0 }, 5, 1 },
+    { 3, 3, { 7, 1, 1, 0, 0 }, 5, 1 },     { 3, 3, { 7, 4, 4, 0, 0 }, 5, 1 }
+};
+
+/***********************************************************************
+ *              Spiel
+ ***********************************************************************/
+
+#define NUM_TRAY    3           /* so viele Teile liegen im Regal */
+#define NUM_GOALS   3           /* so viele Bilder kann eine Aufgabe wollen */
+#define NO_MOT      0xff
+#define NUM_LEVELS  60
+
+/* Ein Teil; kind gilt fuer seine Kacheln zeilenweise von links oben */
+typedef struct {
+    byte    on;                 /* 0 = schon gelegt */
+    byte    shape;
+    byte    kind[MAX_CELLS];
+} Piece;
+
+/* Alles, was zu einem laufenden Spiel gehoert */
+typedef struct {
+    byte    cell[64];
+    Piece   tray[NUM_TRAY];
+    byte    mot[NUM_GOALS];     /* gesuchte Bilder 0 .. 3 oder NO_MOT */
+    byte    goal[NUM_GOALS];    /* so viele fehlen noch */
+    byte    streak;             /* Reihen in Folge */
+    byte    miss;               /* Teile seit der letzten Reihe */
+    byte    helped;             /* Tipp benutzt */
+    word    level;              /* 0 = Endlos-Spiel, sonst Aufgabe ab 1 */
+    word    pieces;             /* gelegte Teile */
+    dword   score;
+} Game;
+static Game gm;
+
+typedef struct {
+    byte    r[8];
+} Mask;
+
+/* Zahl der gesetzten Bits in vier Bits */
+static const byte pop4[16] = { 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4 };
+#define POP8(b)     ((word) pop4[(b) & 15] + pop4[((b) >> 4) & 15])
+
+/* Belegte Zellen des Spiels; dazu in m die mit einem gesuchten Bild */
+static void
+GetMask(Mask *all, Mask *mot)
+{
+    word x, y;
+    byte a, m, k;
+    const byte *c = gm.cell;
+
+    for (y = 0; y < 8; y++) {
+        a = m = 0;
+        for (x = 0; x < 8; x++) {
+            k = *c++;
+            if (k) a |= (byte) (1 << x);
+            if (k >= KIND_MOT) m |= (byte) (1 << x);
+        }
+        all->r[y] = a;
+        mot->r[y] = m;
+    }
+}
+
+/* Passt Form s mit der linken oberen Ecke auf x, y? */
+static Boolean
+Fits(const Mask *m, word s, word x, word y)
+{
+    const Shape *p = &shapes[s];
+    word i;
+
+    if (x + p->w > 8 || y + p->h > 8) return FALSE;
+    for (i = 0; i < p->h; i++) {
+        if (m->r[y + i] & (p->row[i] << x)) return FALSE;
+    }
+    return TRUE;
+}
+
+/* Passt Form s ueberhaupt irgendwo? */
+static Boolean
+FitsAny(const Mask *m, word s)
+{
+    word x, y;
+
+    for (y = 0; y < 8; y++) {
+        for (x = 0; x < 8; x++) if (Fits(m, s, x, y)) return TRUE;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *              FullLines
+ ***********************************************************************
+ * ZWECK:       Volle Zeilen und Spalten suchen.
+ * PARAMETER:   rows, cols  Ergebnis, je ein Bit
+ * RUECKGABE:   wie viele es zusammen sind
+ ***********************************************************************/
+static word
+FullLines(const Mask *m, byte *rows, byte *cols)
+{
+    word y;
+    byte r = 0, c = 0xff;
+
+    for (y = 0; y < 8; y++) {
+        if (m->r[y] == 0xff) r |= (byte) (1 << y);
+        c &= m->r[y];
+    }
+    *rows = r;
+    *cols = c;
+    return POP8(r) + POP8(c);
+}
+
+/* Form s nach x, y legen */
+static void
+PutMask(Mask *m, word s, word x, word y)
+{
+    word i;
+
+    for (i = 0; i < shapes[s].h; i++) m->r[y + i] |= (byte) (shapes[s].row[i] << x);
+}
+
+/* Volle Reihen wegnehmen. RUECKGABE: wie viele; *hit = Bilder darin */
+static word
+ClearMask(Mask *m, const Mask *mot, word *hit)
+{
+    byte rows, cols, gone;
+    word y, n = FullLines(m, &rows, &cols);
+
+    *hit = 0;
+    if (!n) return 0;
+    for (y = 0; y < 8; y++) {
+        gone = (byte) ((rows & (1 << y)) ? 0xff : cols);
+        *hit += POP8(mot->r[y] & gone);
+        m->r[y] &= (byte) ~gone;
+    }
+    return n;
+}
+
+/***********************************************************************
+ *              Judge
+ ***********************************************************************
+ * ZWECK:       Wie gut ist eine Lage? Grosse zusammenhaengende Flaechen
+ *              sind gut, Loecher und Zacken schlecht: gezaehlt werden die
+ *              Wechsel zwischen belegt und frei.
+ * RUECKGABE:   groesser = besser
+ ***********************************************************************/
+static sword
+Judge(const Mask *m)
+{
+    word  y, v, w, edges = 0, used = 0;
+    byte  up = 0xff;
+
+    for (y = 0; y < 8; y++) {
+        v = ((word) m->r[y] << 1) | 0x201;      /* Rand gilt als belegt */
+        w = v ^ (v >> 1);
+        edges += POP8(w & 0xff) + ((w >> 8) & 1);
+        edges += POP8(m->r[y] ^ up);
+        up = m->r[y];
+        used += POP8(up);
+    }
+    edges += POP8(up ^ 0xff);
+    v = 0;
+    if (FitsAny(m, 10)) v += 10;                /* Platz fuer 3 x 3 */
+    if (FitsAny(m, 7)) v += 4;                  /* ... und die Stangen */
+    if (FitsAny(m, 8)) v += 4;
+    return (sword) v - (sword) edges * 2 - (sword) used;
+}
+
+/***********************************************************************
+ *              Neue Teile
+ ***********************************************************************/
+
+/* Beste Stelle fuer Form s. RUECKGABE: Wert, -32000 = passt nirgends */
+static sword
+BestSpot(const Mask *m, const Mask *mot, word s, word *bx, word *by)
+{
+    Mask  t;
+    word  x, y, n, hit;
+    sword v, best = -32000;
+
+    for (y = 0; y + shapes[s].h <= 8; y++) {
+        for (x = 0; x + shapes[s].w <= 8; x++) {
+            if (!Fits(m, s, x, y)) continue;
+            t = *m;
+            PutMask(&t, s, x, y);
+            n = ClearMask(&t, mot, &hit);
+            v = Judge(&t) + (sword) n * 14 + (sword) hit * 5;
+            if (v > best) {
+                best = v;
+                *bx = x;
+                *by = y;
+            }
+        }
+    }
+    return best;
+}
+
+/* Eine Form auslosen. Im Endlos-Spiel werden kleine Teile mit steigender
+ * Punktzahl seltener. */
+static word
+PickShape(void)
+{
+    word i, k, sum = 0, hard;
+
+    hard = (gm.level || gm.score > 8000) ? 2 : (word) gm.score / 4000;
+    if (gm.level) hard = (gm.level > 30) ? 2 : 0;
+    for (i = 0; i < NUM_SHAPES; i++) sum += shapes[i].often;
+    for (;;) {
+        k = Rnd(sum);
+        for (i = 0; k >= shapes[i].often; i++) k -= shapes[i].often;
+        if (shapes[i].n > 3 || !hard || Rnd(3) >= hard) return i;
+    }
+}
+
+/* Farben der Kacheln eines Teils; bei Aufgaben traegt etwa jede dritte ein
+ * gesuchtes Bild */
+static void
+PaintPiece(Piece *p)
+{
+    word i, k;
+    byte col = (byte) (1 + Rnd(NUM_COLORS));
+
+    for (i = 0; i < MAX_CELLS; i++) {
+        p->kind[i] = 0;
+        if (i >= shapes[p->shape].n) continue;
+        p->kind[i] = col;
+        if (!gm.level || Rnd(3)) continue;
+        k = Rnd(NUM_GOALS);
+        if (gm.mot[k] != NO_MOT && gm.goal[k]) p->kind[i] = (byte) (KIND_MOT + gm.mot[k]);
+    }
+}
+
+/***********************************************************************
+ *              MakeTray
+ ***********************************************************************
+ * ZWECK:       Drei neue Teile ins Regal legen.
+ * VORGEHEN:    Auf einer Kopie des Feldes wird jedes ausgeloste Teil gleich
+ *              an seine beste Stelle gelegt und abgeraeumt; das naechste muss
+ *              danach noch passen. So gibt es immer einen Weg. Zum Schluss
+ *              werden die Plaetze im Regal gemischt.
+ ***********************************************************************/
+static void
+MakeTray(void)
+{
+    Mask  m, mot;
+    Piece p;
+    word  i, k, s, tries, x = 0, y = 0, hit;
+
+    GetMask(&m, &mot);
+    for (i = 0; i < NUM_TRAY; i++) {
+        s = ONE;
+        for (tries = 0; tries < 24; tries++) {
+            k = PickShape();
+            if (FitsAny(&m, k)) {
+                s = k;
+                break;
+            }
+        }
+        BestSpot(&m, &mot, s, &x, &y);
+        PutMask(&m, s, x, y);
+        ClearMask(&m, &mot, &hit);
+        gm.tray[i].on = TRUE;
+        gm.tray[i].shape = (byte) s;
+        PaintPiece(&gm.tray[i]);
+    }
+    for (i = NUM_TRAY - 1; i; i--) {
+        k = Rnd(i + 1);
+        p = gm.tray[i];
+        gm.tray[i] = gm.tray[k];
+        gm.tray[k] = p;
+    }
+}
+
+/* Laesst sich noch irgendein Teil legen? */
+static Boolean
+AnyMove(void)
+{
+    Mask m, mot;
+    word i;
+
+    GetMask(&m, &mot);
+    for (i = 0; i < NUM_TRAY; i++) {
+        if (gm.tray[i].on && FitsAny(&m, gm.tray[i].shape)) return TRUE;
+    }
+    return FALSE;
+}
+
+static Boolean
+TrayEmpty(void)
+{
+    return !gm.tray[0].on && !gm.tray[1].on && !gm.tray[2].on;
+}
+
+/***********************************************************************
+ *              Tipp
+ ***********************************************************************/
+
+#define TIP_WIDE    3           /* so viele Plaetze je Teil weiterverfolgen */
+typedef struct {
+    sword v;
+    byte  x, y;
+} Spot;
+
+/* Bester Weg bisher: gelegte Teile, Wert, erster Zug */
+static word  tipDepth;
+static sword tipValue;
+static byte  tipSlot, tipX, tipY;
+
+/***********************************************************************
+ *              TipSearch
+ ***********************************************************************
+ * ZWECK:       Alle Reihenfolgen der uebrigen Teile durchprobieren und je
+ *              Teil die TIP_WIDE besten Plaetze weiterverfolgen.
+ * PARAMETER:   m, mot  Lage
+ *              left    Teile, die noch im Regal liegen (Bits)
+ *              depth   schon gelegt
+ *              sum     Punkte fuer bisher abgeraeumte Reihen
+ *              s0..y0  erster Zug dieses Weges
+ ***********************************************************************/
+static void
+TipSearch(const Mask *m, const Mask *mot, word left, word depth, sword sum,
+          byte s0, byte x0, byte y0)
+{
+    Spot  top[TIP_WIDE];
+    Mask  t;
+    word  i, k, s, x, y, n, hit;
+    sword v;
+
+    if (depth) {
+        v = sum + Judge(m);
+        if (depth > tipDepth || (depth == tipDepth && v > tipValue)) {
+            tipDepth = depth;
+            tipValue = v;
+            tipSlot = s0;
+            tipX = x0;
+            tipY = y0;
+        }
+    }
+    for (i = 0; i < NUM_TRAY; i++) {
+        if (!(left & (1 << i))) continue;
+        s = gm.tray[i].shape;
+        for (k = 0; k < TIP_WIDE; k++) top[k].v = -32000;
+        for (y = 0; y + shapes[s].h <= 8; y++) {
+            for (x = 0; x + shapes[s].w <= 8; x++) {
+                if (!Fits(m, s, x, y)) continue;
+                t = *m;
+                PutMask(&t, s, x, y);
+                n = ClearMask(&t, mot, &hit);
+                v = Judge(&t) + (sword) n * 14 + (sword) hit * 5;
+                if (v <= top[TIP_WIDE - 1].v) continue;
+                for (k = TIP_WIDE - 1; k && top[k - 1].v < v; k--) top[k] = top[k - 1];
+                top[k].v = v;
+                top[k].x = (byte) x;
+                top[k].y = (byte) y;
+            }
+        }
+        for (k = 0; k < TIP_WIDE && top[k].v > -32000; k++) {
+            t = *m;
+            PutMask(&t, s, top[k].x, top[k].y);
+            n = ClearMask(&t, mot, &hit);
+            TipSearch(&t, mot, left & ~(1 << i), depth + 1,
+                      sum + (sword) n * 14 + (sword) hit * 5,
+                      depth ? s0 : (byte) i, depth ? x0 : top[k].x, depth ? y0 : top[k].y);
+        }
+    }
+}
+
+/* RUECKGABE: TRUE = tipSlot, tipX, tipY sagen, was zu tun ist */
+static Boolean
+FindTip(void)
+{
+    Mask m, mot;
+    word i, left = 0;
+
+    GetMask(&m, &mot);
+    for (i = 0; i < NUM_TRAY; i++) if (gm.tray[i].on) left |= 1 << i;
+    tipDepth = 0;
+    tipValue = -32000;
+    TipSearch(&m, &mot, left, 0, 0, 0, 0, 0);
+    return tipDepth != 0;
+}
+
+/***********************************************************************
+ *              Ein Teil legen
+ ***********************************************************************/
+
+/* Was der letzte Zug bewirkt hat */
+static struct {
+    word    lines;              /* volle Reihen und Spalten */
+    word    points;
+    Boolean empty;              /* das Feld ist ganz leer */
+    byte    was[64];            /* Sorten der abgeraeumten Kacheln */
+} res;
+
+/***********************************************************************
+ *              PutPiece
+ ***********************************************************************
+ * ZWECK:       Teil aus dem Regal ins Feld legen, volle Reihen abraeumen,
+ *              Punkte und Bilder zaehlen. Ergebnis in res.
+ * PARAMETER:   slot    Platz im Regal
+ *              x, y    linke obere Ecke; muss passen (Fits)
+ * PUNKTE:      eine je Kachel; fuer n Reihen auf einmal 10, 30, 60, 100 ...
+ *              mal der wievielten Reihe in Folge (hoechstens 8). Die Folge
+ *              reisst nach drei Teilen ohne Reihe. Leeres Feld: 200.
+ ***********************************************************************/
+static void
+PutPiece(word slot, word x, word y)
+{
+    Piece       *p = &gm.tray[slot];
+    const Shape *s = &shapes[p->shape];
+    Mask  m, mot;
+    byte  rows, cols;
+    word  i, j, k = 0, n;
+
+    for (j = 0; j < s->h; j++) {
+        for (i = 0; i < s->w; i++) {
+            if (s->row[j] & (1 << i)) gm.cell[(y + j) * 8 + x + i] = p->kind[k++];
+        }
+    }
+    p->on = FALSE;
+    gm.pieces++;
+    res.points = s->n;
+    res.empty = FALSE;
+    memset(res.was, 0, sizeof(res.was));
+
+    GetMask(&m, &mot);
+    n = FullLines(&m, &rows, &cols);
+    res.lines = n;
+    if (n) {
+        if (gm.streak < 8) gm.streak++;
+        gm.miss = 0;
+        res.points += 5 * n * (n + 1) * gm.streak;
+        res.empty = TRUE;
+        for (i = 0; i < 64; i++) {
+            if ((rows & (1 << (i >> 3))) || (cols & (1 << (i & 7)))) {
+                res.was[i] = gm.cell[i];
+                gm.cell[i] = 0;
+                for (k = 0; k < NUM_GOALS; k++) {
+                    if (gm.mot[k] != NO_MOT && gm.goal[k] &&
+                        res.was[i] == KIND_MOT + gm.mot[k]) gm.goal[k]--;
+                }
+            } else if (gm.cell[i]) res.empty = FALSE;
+        }
+        if (res.empty) res.points += 200;
+    } else if (++gm.miss >= 3) {
+        gm.streak = 0;
+        gm.miss = 3;
+    }
+    gm.score += res.points;
+}
+
+/* Aufgabe erfuellt? */
+static Boolean
+GoalsDone(void)
+{
+    return gm.level && !gm.goal[0] && !gm.goal[1] && !gm.goal[2];
+}
+
+/***********************************************************************
+ *              Ein Spiel beginnen
+ ***********************************************************************/
+
+/***********************************************************************
+ *              NewGame
+ ***********************************************************************
+ * ZWECK:       Feld, Ziele und erste Teile fuer ein neues Spiel.
+ * PARAMETER:   level   0 = Endlos-Spiel, sonst Aufgabe 1 .. NUM_LEVELS
+ * VORGEHEN:    Das Muster einer Aufgabe entsteht aus ihrer Nummer als
+ *              Zufallsstart und ist darum immer dasselbe; die Teile im Regal
+ *              sind jedes Mal andere.
+ ***********************************************************************/
+static void
+NewGame(word level)
+{
+    dword keep;
+    word  x, y, i, k, n, full, first;
+    byte  a, b, kind, rows, cols;
+    Mask  m, mot;
+
+    memset(&gm, 0, sizeof(gm));
+    for (i = 0; i < NUM_GOALS; i++) gm.mot[i] = NO_MOT;
+    gm.level = level;
+    if (level) {
+        keep = sSeed;
+        sSeed = (dword) level * 7919 + 4242;
+        Rnd(2);
+        n = (level < 5) ? 1 : (level < 25) ? 2 : 3;     /* gesuchte Bilder */
+        first = Rnd(NUM_MOTS);
+        for (i = 0; i < n; i++) {
+            gm.mot[i] = (byte) ((first + i) % NUM_MOTS);
+            gm.goal[i] = (byte) (6 + level / 6 + Rnd(4));
+        }
+        /* Muster, links und rechts gespiegelt */
+        full = 24 + level / 3;                          /* Prozent */
+        a = (byte) (1 + Rnd(NUM_COLORS));
+        b = (byte) (1 + Rnd(NUM_COLORS));
+        for (y = 0; y < 8; y++) {
+            for (x = 0; x < 4; x++) {
+                if (Rnd(100) >= full) continue;
+                kind = (Rnd(2)) ? a : b;
+                if (Rnd(3) == 0) kind = (byte) (KIND_MOT + gm.mot[Rnd(n)]);
+                gm.cell[y * 8 + x] = gm.cell[y * 8 + 7 - x] = kind;
+            }
+        }
+        /* keine Reihe darf schon voll sein */
+        GetMask(&m, &mot);
+        FullLines(&m, &rows, &cols);
+        for (k = 0; k < 8; k++) {
+            if (rows & (1 << k)) gm.cell[k * 8 + 3] = gm.cell[k * 8 + 4] = 0;
+            if (cols & (1 << k)) gm.cell[24 + k] = 0;
+        }
+        sSeed = keep;
+    }
+    MakeTray();
+}
+
+#pragma code_seg()
+
+/* Vorgaben der Aufgaben, mit diesen Regeln ausgerechnet */
+@include "kkziel.goh"

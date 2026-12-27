@@ -1,0 +1,1101 @@
+/***********************************************************************
+ *
+ *  PROJEKT:   Kachelkater 1.0 fuer FreeGEOS
+ *  DATEI:     kkbild.goh  -  Stube, Ofen, Feld und alles, was darin ist
+ *
+ *  Je Bild werden zuerst alle geaenderten Rechtecke gesammelt (Dirty);
+ *  sich ueberschneidende werden dabei zusammengefasst. Danach wird jedes
+ *  einmal im Speicher zusammengesetzt (Compose, kkmal.goh): Wand, Fenster,
+ *  Ofen, Kacheln, Regal, Kater, Splitter, und dann gezeigt.
+ *
+ *  Schrift, Knoepfe und die Tafeln zeichnet GEOS direkt (kktafel.goh).
+ *
+ ***********************************************************************/
+
+#pragma code_seg("DrawCode")
+
+/***********************************************************************
+ *              Muster
+ ***********************************************************************/
+
+/* Muster von 128 x 64 Punkten, die sich nahtlos wiederholen */
+#define TX_WALL     0           /* gestreifte Tapete */
+#define TX_FLOOR    1           /* Dielen, aus der Maserung TexWood */
+#define TX_WOOD     2           /* Regal und Rahmen */
+#define TX_OVEN     3           /* weisse Kacheln des Ofens */
+#define NUM_TEX     4
+#define TEX_W       128
+#define TEX_H       64
+
+static MemHandle sTex[NUM_TEX];
+static byte     *texP[NUM_TEX];         /* gesperrt, solange gemalt wird */
+
+/* Ein Punkt der Tapete: breite Streifen, im hellen eine kleine Raute */
+static byte
+WallDot(word x, word y)
+{
+    word s = x & 31, d;
+
+    if (s == 0 || s == 16) return COL(CR_WALL, 11);
+    if (s > 16) return COL(CR_WALL, 8);
+    s = (s > 8) ? s - 8 : 8 - s;
+    d = y & 31;
+    d = (d > 16) ? d - 16 : 16 - d;
+    return (byte) ((s + d < 4) ? COL(CR_WALL, 12) : COL(CR_WALL, 9));
+}
+
+/* Ein Punkt der Ofenkacheln: 32 x 32 mit Fuge, Licht von links oben */
+static byte
+OvenDot(word x, word y)
+{
+    x &= 31;
+    y &= 31;
+    if (x == 31 || y == 31) return COL(CR_CREAM, 5);
+    if (x == 30 || y == 30) return COL(CR_CREAM, 8);
+    if (x == 0 || y == 0) return COL(CR_CREAM, 14);
+    if (x > 4 && x < 26 && y > 4 && y < 26) {
+        return (byte) ((x == 5 || y == 5) ? COL(CR_CREAM, 9) : COL(CR_CREAM, 12));
+    }
+    return COL(CR_CREAM, 11);
+}
+
+/* Muster t berechnen. RUECKGABE: FALSE = kein Speicher */
+static Boolean
+MakeTexture(word t)
+{
+    const byte *s;
+    byte *d;
+    word  x, y, v;
+
+    sTex[t] = MemAlloc(TEX_W * TEX_H, HF_SWAPABLE, 0);
+    if (!sTex[t]) return FALSE;
+    MemLock(OptrToHandle(@TexWood));
+    s = (const byte *) LMemDeref(@TexWood);
+    d = (byte *) MemLock(sTex[t]);
+    for (y = 0; y < TEX_H; y++) {
+        for (x = 0; x < TEX_W; x++) {
+            v = *s++;
+            switch (t) {
+            case TX_WALL: *d++ = WallDot(x, y); break;
+            case TX_OVEN: *d++ = OvenDot(x, y); break;
+            case TX_WOOD: *d++ = (byte) COL(CR_FLOOR, 5 + v / 3); break;
+            default:                            /* Dielen mit Fugen */
+                if ((y & 15) == 15 || ((y & 16) ? x == 20 : x == 90)) v = 1;
+                else v = 3 + v / 3 + ((y & 15) == 0 ? 2 : 0);
+                *d++ = (byte) COL(CR_FLOOR, v);
+            }
+        }
+    }
+    MemUnlock(sTex[t]);
+    MemUnlock(OptrToHandle(@TexWood));
+    return TRUE;
+}
+
+static void
+TexFree(void)
+{
+    word t;
+
+    for (t = 0; t < NUM_TEX; t++) {
+        if (sTex[t]) MemFree(sTex[t]);
+        sTex[t] = NullHandle;
+    }
+}
+
+/* Fehlende Muster anlegen. RUECKGABE: TRUE = alle da */
+static Boolean
+TexInit(void)
+{
+    word t;
+
+    for (t = 0; t < NUM_TEX; t++) {
+        if (!sTex[t] && !MakeTexture(t)) return FALSE;
+    }
+    return TRUE;
+}
+
+/* Rechteck mit Muster t fuellen, das um ox, oy verschoben ist, damit es am
+ * Gegenstand klebt und nicht am Teilstueck */
+static void
+TexBox(word t, sword l, sword top, sword r, sword b, sword ox, sword oy)
+{
+    const byte *row;
+    byte *q;
+    word  x, n, k;
+
+    if (l < cvL) l = cvL;
+    if (r > cvR) r = cvR;
+    if (top < cvT) top = cvT;
+    if (b > cvB) b = cvB;
+    if (l >= r) return;
+    for (; top < b; top++) {
+        q = cvP + (word) (top - cvT) * cvW + (word) (l - cvL);
+        row = texP[t] + ((word) (top - oy) & (TEX_H - 1)) * TEX_W;
+        x = (word) (l - ox) & (TEX_W - 1);
+        for (n = r - l; n; n -= k) {
+            k = TEX_W - x;
+            if (k > n) k = n;
+            CopyFwd(q, row + x, k);
+            q += k;
+            x = 0;
+        }
+    }
+}
+
+/***********************************************************************
+ *              Kleine Helfer
+ ***********************************************************************/
+
+static Boolean
+InCanvas(const Box *b)
+{
+    return OVERLAP(b->l, b->t, b->r, b->b, cvL, cvT, cvR, cvB);
+}
+
+static void
+SetBox(Box *b, sword l, sword t, sword r, sword bt)
+{
+    b->l = l;
+    b->t = t;
+    b->r = r;
+    b->b = bt;
+}
+
+/* Kasten mit Lichtkante oben links und Schattenkante unten rechts, e dick;
+ * innen bleibt frei */
+static void
+Rim(const Box *b, sword e, byte hi, byte lo)
+{
+    FillBox(b->l, b->t, b->r, b->t + e, hi);
+    FillBox(b->l, b->t + e, b->l + e, b->b, hi);
+    FillBox(b->l + e, b->b - e, b->r, b->b, lo);
+    FillBox(b->r - e, b->t + e, b->r, b->b - e, lo);
+}
+
+/***********************************************************************
+ *              Fenster
+ ***********************************************************************/
+
+/* Abend draussen: Verlauf, Mond, verschneite Huegel, Tannen, Schnee */
+static void
+PaintWindow(void)
+{
+    static const byte bayer[4] = { 2, 9, 5, 13 };
+    Box   o;
+    sword y, w, h = pane.b - pane.t, m = (pane.l + pane.r) / 2, e = Z(4), i;
+
+    SetBox(&o, pane.l - Z(12), pane.t - Z(9), pane.r + Z(12), pane.b + Z(16));
+    if (!InCanvas(&o)) return;
+    /* Rahmen und Fensterbrett */
+    SetBox(&o, pane.l - e - Z(1), pane.t - e - Z(1), pane.r + e + Z(1), pane.b + e + Z(1));
+    FillBox(o.l, o.t, o.r, o.b, COL(CR_BARK, 1));
+    SetBox(&o, pane.l - e, pane.t - e, pane.r + e, pane.b + e);
+    TexBox(TX_WOOD, o.l, o.t, o.r, o.b, 0, 0);
+    Rim(&o, Z(1), COL(CR_FLOOR, 13), COL(CR_FLOOR, 4));
+    for (y = pane.t; y < pane.b; y++) {
+        if (y < cvT || y >= cvB) continue;
+        i = (y - pane.t) * 9 / h * 16 + (y - pane.t) * 9 % h * 16 / h;  /* 0 .. 143 */
+        FillBox(pane.l, y, pane.r, y + 1, (byte) COL(CR_NIGHT, 2 + ((i + bayer[y & 3]) >> 4)));
+    }
+    DrawSprite(SP_MOON, pane.l + Z(64), pane.t + Z(17));
+    /* zwei Huegel voll Schnee */
+    for (y = pane.b - Z(26); y < pane.b; y++) {
+        if (y < cvT || y >= cvB) continue;
+        w = OvalHalf(Z(70), Z(26), pane.b - y);
+        i = pane.l + Z(20) + w;
+        FillBox(pane.l, y, i < pane.r ? i : pane.r, y + 1, COL(CR_NIGHT, 13));
+    }
+    DrawSprite(SP_FIR, pane.l + Z(24), pane.b - Z(9));
+    for (y = pane.b - Z(18); y < pane.b; y++) {
+        if (y < cvT || y >= cvB) continue;
+        w = OvalHalf(Z(76), Z(18), pane.b - y);
+        i = pane.r - Z(16) - w;
+        FillBox(i > pane.l ? i : pane.l, y, pane.r, y + 1, COL(CR_GRAY, 15));
+    }
+    if (sOpts & OPT_GUESTS) {
+        for (i = 0; i < NUM_FLAKES; i++) {
+            w = (flakes[i].v & 1) ? Z(2) : Z(1) + 1;
+            FillBox(pane.l + PIX(flakes[i].x), pane.t + PIX(flakes[i].y),
+                    pane.l + PIX(flakes[i].x) + w, pane.t + PIX(flakes[i].y) + w, COL(CR_GRAY, 15));
+        }
+    }
+    /* Kreuz, Fensterbrett, Vorhaenge */
+    y = pane.t + h * 2 / 5;
+    FillBox(m - Z(2), pane.t, m + Z(2), pane.b, COL(CR_FLOOR, 8));
+    FillBox(m - Z(2), pane.t, m - Z(1), pane.b, COL(CR_FLOOR, 12));
+    FillBox(pane.l, y - Z(1), pane.r, y + Z(2), COL(CR_FLOOR, 8));
+    FillBox(pane.l, y - Z(1), pane.r, y, COL(CR_FLOOR, 12));
+    SetBox(&o, pane.l - Z(10), pane.b + e, pane.r + Z(10), pane.b + e + Z(7));
+    FillBox(o.l, o.t, o.r, o.b, COL(CR_FLOOR, 9));
+    Rim(&o, Z(1), COL(CR_FLOOR, 14), COL(CR_FLOOR, 3));
+    ToneBox(o.l + Z(2), o.b, o.r - Z(2), o.b + Z(3), TONE_DARK);
+    DrawSprite(SP_CURL, pane.l - Z(7), pane.t - Z(5));
+    DrawSprite(SP_CURR, pane.r + Z(7), pane.t - Z(5));
+    FillBox(pane.l - Z(10), pane.t - Z(7), pane.r + Z(10), pane.t - Z(4), COL(CR_BARK, 4));
+    FillBox(pane.l - Z(10), pane.t - Z(7), pane.r + Z(10), pane.t - Z(6), COL(CR_BARK, 9));
+}
+
+/***********************************************************************
+ *              Schiefertafel
+ ***********************************************************************/
+
+#define DIG_W       Z(10)       /* so breit steht eine Ziffer */
+
+/* Zahl v in Ziffern zerlegen. RUECKGABE: Anzahl; d[0] ist die letzte */
+static word
+Digits(dword v, byte *d)
+{
+    word n = 0;
+
+    do {
+        d[n++] = (byte) (v % 10);
+        v /= 10;
+    } while (v && n < 9);
+    return n;
+}
+
+/* Zahl malen, x = Mitte, y = oben */
+static void
+DrawNumber(dword v, sword x, sword y)
+{
+    byte d[10];
+    word n = Digits(v, d);
+
+    x -= (sword) n * DIG_W / 2;
+    while (n--) {
+        DrawSprite(SP_DIG0 + d[n], x, y);
+        x += DIG_W;
+    }
+}
+
+/* Mitte der Spalte k auf der Tafel; so viele Bilder sind gesucht */
+static sword
+GoalX(word k)
+{
+    word i, n = 0;
+
+    for (i = 0; i < NUM_GOALS; i++) if (gm.mot[i] != NO_MOT) n++;
+    return (slate.l + slate.r) / 2 + ((sword) k * 2 - (sword) n + 1) * Z(18);
+}
+
+static void
+PaintSlate(void)
+{
+    Box   o;
+    sword e = Z(5), m = (slate.l + slate.r) / 2, x;
+    word  k;
+
+    SetBox(&o, slate.l, slate.t - Z(10), slate.r + Z(3), slate.b + Z(4));
+    if (!InCanvas(&o)) return;
+    /* Schnur, Schatten, Rahmen, Schiefer */
+    for (x = 0; x < Z(10); x++) {
+        FillBox(m - x * 3, slate.t - Z(10) + x, m - x * 3 + 3, slate.t - Z(10) + x + 1, COL(CR_BARK, 4));
+        FillBox(m + x * 3, slate.t - Z(10) + x, m + x * 3 + 3, slate.t - Z(10) + x + 1, COL(CR_BARK, 4));
+    }
+    FillBox(m - Z(1), slate.t - Z(11), m + Z(1) + 1, slate.t - Z(9), COL(CR_IRON, 3));
+    ToneBox(slate.l + Z(3), slate.t + Z(4), slate.r + Z(3), slate.b + Z(4), TONE_DARK);
+    FillBox(slate.l, slate.t, slate.r, slate.b, COL(CR_BARK, 1));
+    SetBox(&o, slate.l + 1, slate.t + 1, slate.r - 1, slate.b - 1);
+    TexBox(TX_WOOD, o.l, o.t, o.r, o.b, 40, 7);
+    Rim(&o, Z(1), COL(CR_FLOOR, 13), COL(CR_FLOOR, 4));
+    FillBox(slate.l + e, slate.t + e, slate.r - e, slate.b - e, COL(CR_IRON, 1));
+    FillBox(slate.l + e + Z(1), slate.t + e + Z(1), slate.r - e, slate.b - e, COL(CR_IRON, 3));
+    if (gm.level) {                             /* gesuchte Bilder */
+        for (k = 0; k < NUM_GOALS; k++) {
+            if (gm.mot[k] == NO_MOT) continue;
+            x = GoalX(k);
+            DrawSprite(SP_MOT0 + gm.mot[k], x, slate.t + Z(26));
+            if (sGoalShown[k]) DrawNumber(sGoalShown[k], x, slate.t + Z(44));
+            else DrawSprite(SP_GOLD, x, slate.t + Z(56));
+        }
+        return;
+    }
+    DrawNumber(sScoreShown, m, slate.t + Z(17));
+    DrawSprite(SP_CROWN, slate.l + Z(24), slate.t + Z(58));
+    DrawNumber(sSave.best > gm.score ? sSave.best : gm.score, m + Z(16), slate.t + Z(49));
+}
+
+/***********************************************************************
+ *              Regal, Boden, Kissen
+ ***********************************************************************/
+
+static void
+PaintRoom(void)
+{
+    Box   o;
+    sword l, r, y;
+    word  i;
+
+    if (cvT < floorY) TexBox(TX_WALL, cvL, cvT, cvR, floorY, 0, hudH);
+    /* Fussleiste und Dielen */
+    FillBox(cvL, floorY - Z(9), cvR, floorY, COL(CR_CREAM, 11));
+    FillBox(cvL, floorY - Z(9), cvR, floorY - Z(8), COL(CR_CREAM, 14));
+    FillBox(cvL, floorY - Z(2), cvR, floorY - Z(1), COL(CR_CREAM, 7));
+    FillBox(cvL, floorY - Z(1), cvR, floorY, COL(CR_BARK, 1));
+    TexBox(TX_FLOOR, cvL, floorY, cvR, cvB, 0, floorY);
+    ToneBox(cvL, floorY, cvR, floorY + Z(3), TONE_DARK);
+
+    PaintWindow();
+    PaintSlate();
+    DrawSprite(SP_NICHE, holeX, floorY);
+    if (mouse.on) DrawSprite(SP_MOUSE0 + mouse.pic, holeX, floorY - Z(1));
+
+    /* das Regal */
+    l = trayX - Z(46);
+    r = trayX + 2 * trayDX + Z(46);
+    y = trayY + Z(40);
+    SetBox(&o, l, y, r + Z(3), y + Z(22));
+    if (InCanvas(&o)) {
+        ToneBox(l + Z(5), y + Z(8), r + Z(3), y + Z(13), TONE_DARK);
+        for (i = 0; i < 2; i++) {               /* zwei Konsolen */
+            sword c = i ? r - Z(30) : l + Z(22);
+            FillBox(c, y + Z(8), c + Z(8), y + Z(20), COL(CR_BARK, 1));
+            FillBox(c + 1, y + Z(8), c + Z(8) - 1, y + Z(20) - 1, COL(CR_FLOOR, 5));
+            FillBox(c + 1, y + Z(8), c + Z(2), y + Z(20) - 1, COL(CR_FLOOR, 9));
+        }
+        FillBox(l, y, r, y + Z(9), COL(CR_BARK, 1));
+        SetBox(&o, l + 1, y + 1, r - 1, y + Z(9) - 1);
+        TexBox(TX_WOOD, o.l, o.t, o.r, o.b, 9, y);
+        Rim(&o, Z(1), COL(CR_FLOOR, 14), COL(CR_FLOOR, 4));
+    }
+}
+
+/***********************************************************************
+ *              Der Ofen
+ ***********************************************************************/
+
+/* Feuerloch mit Holz und Flammen */
+static void
+PaintFire(void)
+{
+    static const byte wide[4] = { 2, 3, 4, 5 };
+    Box   o;
+    sword m = (fire.l + fire.r) / 2, y, w, h = fire.b - fire.t;
+    word  i, n = wide[sHeat], v;
+
+    SetBox(&o, fire.l - Z(5), fire.t - Z(5), fire.r + Z(5), fire.b + Z(5));
+    if (!InCanvas(&o)) return;
+    FillBox(o.l, o.t, o.r, o.b, COL(CR_BARK, 1));
+    SetBox(&o, o.l + 1, o.t + 1, o.r - 1, o.b - 1);
+    FillBox(o.l, o.t, o.r, o.b, COL(CR_IRON, 6));
+    Rim(&o, Z(1), COL(CR_IRON, 11), COL(CR_IRON, 2));
+    /* innen: unten glueht es */
+    for (y = fire.t; y < fire.b; y++) {
+        if (y < cvT || y >= cvB) continue;
+        v = (word) (y - fire.t) * (3 + sHeat) / (word) h;
+        FillBox(fire.l, y, fire.r, y + 1, (byte) (v ? COL(CR_RED, v) : COL(CR_BARK, 0)));
+    }
+    FillBox(fire.l, fire.t, fire.r, fire.t + Z(2), COL(CR_BARK, 0));
+    DrawSprite(SP_LOGS, m, fire.b - Z(1));
+    for (i = 0; i < n; i++) {
+        w = ((sword) i * 2 - (sword) n + 1) * Z(9);
+        DrawSprite(SP_FIRE0 + flamePic[i], m + w, fire.b - Z((i & 1) ? 1 : 4));
+    }
+    /* hohe Flammen verschwinden hinter dem Rahmen */
+    FillBox(fire.l, fire.t - Z(5) + 1, fire.r, fire.t - Z(5) + 1 + Z(1), COL(CR_IRON, 11));
+    FillBox(fire.l, fire.t - Z(5) + 1 + Z(1), fire.r, fire.t, COL(CR_IRON, 6));
+}
+
+/* Alles vom Ofen ausser dem Feld */
+static void
+PaintOven(void)
+{
+    Box   o;
+    sword e = Z(1), x, y, k;
+    word  i;
+    static const byte pipe[8] = { 1, 5, 9, 11, 8, 6, 4, 2 };
+
+    SetBox(&o, oven.l - Z(8), hudH, oven.r + Z(9), H);
+    if (!InCanvas(&o)) return;
+    /* Ofenrohr */
+    x = oven.r - Z(64);
+    for (i = 0; i < 8; i++) {
+        k = Z(28);
+        FillBox(x + (sword) i * k / 8, hudH, x + (sword) (i + 1) * k / 8, oven.t, COL(CR_IRON, pipe[i]));
+    }
+    FillBox(x - Z(3), oven.t - Z(5), x + Z(31), oven.t, COL(CR_BARK, 1));
+    FillBox(x - Z(2), oven.t - Z(4), x + Z(30), oven.t - Z(1), COL(CR_IRON, 8));
+    /* Kerze auf dem Sims */
+    DrawSprite(SP_CANDLE, oven.l + Z(30), oven.t);
+    DrawSprite(SP_CANDLE, oven.l + Z(48), oven.t);
+    /* Schatten an der Wand und auf dem Boden */
+    ToneBox(oven.r, oven.t + Z(12), oven.r + Z(6), oven.b, TONE_DARK);
+    ToneBox(oven.l - Z(2), oven.b, oven.r + Z(8), oven.b + Z(4), TONE_DARK);
+    /* Koerper aus weissen Kacheln */
+    FillBox(oven.l, oven.t + Z(10), oven.r, oven.b, COL(CR_BARK, 1));
+    TexBox(TX_OVEN, oven.l + 1, oven.t + Z(10), oven.r - 1, oven.b - Z(6), oven.l + 1, oven.t + Z(13));
+    FillBox(oven.l + 1, oven.b - Z(6), oven.r - 1, oven.b - 1, COL(CR_IRON, 5));
+    FillBox(oven.l + 1, oven.b - Z(6), oven.r - 1, oven.b - Z(5), COL(CR_IRON, 10));
+    /* Sims mit blauem Band */
+    SetBox(&o, oven.l - Z(6), oven.t, oven.r + Z(6), oven.t + Z(12));
+    FillBox(o.l, o.t, o.r, o.b, COL(CR_BARK, 1));
+    SetBox(&o, o.l + 1, o.t + 1, o.r - 1, o.b - 1);
+    FillBox(o.l, o.t, o.r, o.b, COL(CR_CREAM, 12));
+    Rim(&o, e, COL(CR_CREAM, 15), COL(CR_CREAM, 6));
+    FillBox(o.l + e, o.t + Z(4), o.r - e, o.t + Z(7), COL(CR_BLUE, 7));
+    ToneBox(oven.l, oven.t + Z(12), oven.r, oven.t + Z(14), TONE_DARK);
+    /* Messingrahmen um das Feld */
+    k = 8 * CS;
+    y = Z(5);
+    SetBox(&o, brdX - y, brdY - y, brdX + k + y, brdY + k + y);
+    FillBox(o.l - 1, o.t - 1, o.r + 1, o.b + 1, COL(CR_BARK, 1));
+    FillBox(o.l, o.t, o.r, o.b, COL(CR_YELLOW, 7));
+    Rim(&o, e, COL(CR_YELLOW, 13), COL(CR_YELLOW, 3));
+    SetBox(&o, brdX - e - 1, brdY - e - 1, brdX + k + e + 1, brdY + k + e + 1);
+    Rim(&o, e + 1, COL(CR_YELLOW, 2), COL(CR_YELLOW, 11));
+    PaintFire();
+}
+
+/***********************************************************************
+ *              Das Feld
+ ***********************************************************************/
+
+/* Eine Zelle, wie sie in cellShown steht */
+static void
+PaintCell(word n)
+{
+    sword x = brdX + (sword) (n & 7) * CS, y = brdY + (sword) (n >> 3) * CS;
+    word  k = cellShown[n], ph, size;
+    sword e = Z(1), i;
+
+    if (!OVERLAP(x, y, x + CS, y + CS, cvL, cvT, cvR, cvB)) return;
+    ph = (k >> LK_PHASE) & 15;
+    if (!(k & LK_KIND) || (k & LK_POP)) {       /* leere Mulde */
+        FillBox(x, y, x + CS, y + CS, COL(CR_BARK, 3));
+        FillBox(x, y, x + CS, y + e, COL(CR_BARK, 1));
+        FillBox(x, y, x + e, y + CS, COL(CR_BARK, 1));
+        FillBox(x + e, y + CS - e, x + CS, y + CS, COL(CR_BARK, 5));
+        FillBox(x + CS - e, y + e, x + CS, y + CS, COL(CR_BARK, 5));
+    }
+    if (k & LK_KIND) {
+        if (k & LK_POP) {                       /* leuchtet auf und schrumpft */
+            size = (ph > 6) ? (word) CS : (word) CS * ph / 7;
+            i = (CS - (sword) size) / 2;
+            DrawTile(k & LK_KIND, x + i, y + i, (sword) size);
+            ToneBox(x + i, y + i, x + i + (sword) size, y + i + (sword) size,
+                    (ph & 1) ? TONE_GLOW : TONE_LIGHT);
+        } else {
+            DrawTile(k & LK_KIND, x, y, CS);
+            if (k & LK_GLOW) ToneBox(x, y, x + CS, y + CS, TONE_GLOW);
+            else if (k & LK_GHOST) ToneBox(x, y, x + CS, y + CS, TONE_GHOST);
+            else if (k & LK_GRAY) ToneBox(x, y, x + CS, y + CS, TONE_GRAY);
+            else if (k & LK_LAND) ToneBox(x, y, x + CS, y + CS, TONE_LIGHT);
+        }
+    }
+    if (k & LK_CURSOR) {                        /* Rahmen der Tastaturauswahl */
+        FillBox(x, y, x + CS, y + 2 * e, COL(CR_GRAY, 15));
+        FillBox(x, y + CS - 2 * e, x + CS, y + CS, COL(CR_GRAY, 15));
+        FillBox(x, y, x + 2 * e, y + CS, COL(CR_GRAY, 15));
+        FillBox(x + CS - 2 * e, y, x + CS, y + CS, COL(CR_GRAY, 15));
+    }
+}
+
+static void
+PaintCells(void)
+{
+    word i;
+
+    for (i = 0; i < 64; i++) PaintCell(i);
+}
+
+/***********************************************************************
+ *              Rechtecke der beweglichen Dinge
+ ***********************************************************************/
+
+/* Die Kacheln eines Teils toenen (Schatten, Leuchten); Ecke x, y */
+static void
+TonePiece(const Piece *p, sword x, sword y, sword size, word tone)
+{
+    const Shape *s = &shapes[p->shape];
+    word  i, j;
+    sword l, t;
+
+    for (j = 0; j < s->h; j++) {
+        for (i = 0; i < s->w; i++) {
+            if (!(s->row[j] & (1 << i))) continue;
+            l = x + (sword) i * size;
+            t = y + (sword) j * size;
+            ToneBox(l, t, l + size, t + size, tone);
+        }
+    }
+}
+
+/* Teil p mit Schatten malen: linke obere Ecke x, y, Kantenlaenge size je
+ * Kachel */
+static void
+DrawPiece(const Piece *p, sword x, sword y, sword size)
+{
+    const Shape *s = &shapes[p->shape];
+    word  i, j, k = 0;
+
+    TonePiece(p, x + size / 5, y + size / 5, size, TONE_DARK);
+    for (j = 0; j < s->h; j++) {
+        for (i = 0; i < s->w; i++) {
+            if (s->row[j] & (1 << i)) {
+                DrawTile(p->kind[k++], x + (sword) i * size, y + (sword) j * size, size);
+            }
+        }
+    }
+}
+
+/* Fach i des Regals, unten mit dem Schatten auf dem Brett */
+static void
+TrayBox(word i, Box *b)
+{
+    sword x = trayX + (sword) i * trayDX;
+
+    SetBox(b, x - Z(43), trayY - Z(40), x + Z(43), trayY + Z(44));
+}
+
+/* Teil i im Regal: so gross ist eine Kachel, x, y = seine Ecke */
+static sword
+TrayPos(word i, sword *x, sword *y)
+{
+    const Shape *s = &shapes[gm.tray[i].shape];
+    sword size = TS;
+
+    if (trayT[i]) {
+        size = (trayT[i] >= GROW_STEPS) ? 0 :
+               (sword) (TS * (GROW_STEPS - (sword) trayT[i]) / GROW_STEPS);
+    }
+    *x = trayX + (sword) i * trayDX - (sword) s->w * size / 2;
+    *y = trayY + Z(39) - (sword) s->h * size;           /* steht auf dem Brett */
+    return size;
+}
+
+/* Das Teil in der Hand: Ecke und Rechteck mit Schatten */
+static void
+HeldPos(sword *x, sword *y)
+{
+    const Shape *s = &shapes[gm.tray[held.slot].shape];
+
+    *x = PIX(held.cx) - (sword) s->w * held.size / 2;
+    *y = PIX(held.cy) - (sword) s->h * held.size / 2;
+}
+static void
+HeldBox(Box *b)
+{
+    const Shape *s = &shapes[gm.tray[held.slot].shape];
+
+    HeldPos(&b->l, &b->t);
+    b->r = b->l + (sword) s->w * held.size + held.size / 5 + 1;
+    b->b = b->t + (sword) s->h * held.size + held.size / 5 + 1;
+}
+
+/* Kater: ganzes Tier, nur Gesicht, nur Schwanz */
+static void
+CatBox(Box *b)
+{
+    SpriteBox(cat.pic, cat.x, cat.y, b);
+}
+static void
+FaceBox(Box *b)
+{
+    SetBox(b, cat.x - Z(26), cat.y - Z(88), cat.x + Z(26), cat.y - Z(46));
+}
+static void
+TailBox(Box *b)
+{
+    SpriteBox(SP_TAIL0, catX + Z(20), catY - Z(4), b);
+}
+
+static void
+BubbleBox(Box *b)
+{
+    SetBox(b, bubL - Z(12), bubT, bubR, bubB);  /* mit der Spitze */
+}
+
+static void
+FloatBox(const Float *f, Box *b)
+{
+    SetBox(b, f->x - Z(32), f->y, f->x + Z(32), f->y + Z(18) + 2);
+}
+
+/***********************************************************************
+ *              Alles in das Stueck malen
+ ***********************************************************************/
+
+static void
+PaintCat(void)
+{
+    Box b;
+
+    SpriteBox(SP_CUSHION, catX, catY - Z(2), &b);
+    if (InCanvas(&b)) DrawSprite(SP_CUSHION, catX, catY - Z(2));
+    TailBox(&b);
+    if (cat.pic != SP_SLEEP && InCanvas(&b)) {
+        DrawSprite(SP_TAIL0 + cat.tail, catX + Z(20), catY - Z(4));
+    }
+    CatBox(&b);
+    if (!InCanvas(&b)) return;
+    DrawSprite(cat.pic, cat.x, cat.y);
+    if (cat.pic == SP_SLEEP) return;
+    DrawSprite(SP_EYE_L + cat.eye, cat.x, cat.y - Z(74));
+    DrawSprite(SP_MOUTH0 + cat.mouth, cat.x, cat.y - Z(61));
+}
+
+/* Sprechblase mit runden Ecken und einer Spitze nach links */
+static void
+PaintBubble(void)
+{
+    static const byte cut[5] = { 5, 3, 2, 1, 1 };
+    sword i, x, y, m = (bubT + bubB) / 2;
+
+    for (y = bubT; y < bubB; y++) {
+        i = (y - bubT < bubB - 1 - y) ? y - bubT : bubB - 1 - y;
+        i = i * 8 / sz;
+        x = (i < 5) ? Z(cut[i]) : 0;
+        FillBox(bubL + x, y, bubR - x, y + 1, COL(CR_BARK, 1));
+        if (y > bubT && y < bubB - 1) {
+            FillBox(bubL + x + 1, y, bubR - x - 1, y + 1, COL(CR_GRAY, 15));
+        }
+        i = y - m;                              /* Spitze: Dreieck */
+        if (i < 0) i = -i;
+        if (i < Z(6)) {
+            x = bubL - Z(12) + i * 2;
+            FillBox(x, y, bubL + 1, y + 1, COL(CR_BARK, 1));
+            if (i < Z(6) - 1) FillBox(x + 2, y, bubL + 2, y + 1, COL(CR_GRAY, 15));
+        }
+    }
+}
+
+/* Aufsteigende Punkte: + und Zahl */
+static void
+PaintFloat(const Float *f)
+{
+    byte  d[10];
+    word  n = Digits(f->val, d);
+    sword x = f->x - (sword) (n + 1) * DIG_W / 2;
+
+    DrawSprite(SP_PLUS, x, f->y);
+    while (n--) {
+        x += DIG_W;
+        DrawSprite(SP_DIG0 + d[n], x, f->y);
+    }
+}
+
+/* Alles Bewegliche in fester Schichtfolge; sie ist die sichtbare Tiefe */
+static void
+PaintThings(void)
+{
+    const Flyer *g;
+    const Float *f;
+    const Bit   *c;
+    const Star  *s;
+    const Puff  *u;
+    word         i;
+    sword        h, x, y, size;
+    Box          b;
+
+    for (i = 0; i < NUM_TRAY; i++) {
+        if (!gm.tray[i].on || (held.mode != HM_NONE && held.slot == i)) continue;
+        TrayBox(i, &b);
+        if (!InCanvas(&b)) continue;
+        size = TrayPos(i, &x, &y);
+        if (!size) continue;
+        DrawPiece(&gm.tray[i], x, y, size);
+        if (sTipT && i == sTipSlot && (sClock & 8)) {   /* blinkt */
+            TonePiece(&gm.tray[i], x, y, size, TONE_GLOW);
+        }
+    }
+    PaintCat();
+    if (sBubText) PaintBubble();
+    for (u = puffs; u < puffs + NUM_PUFFS; u++) {
+        if (u->on) DrawSprite(SP_PUFF0 + u->t / 4, u->x, u->y);
+    }
+    for (g = flyers; g < flyers + NUM_FLYERS; g++) {
+        if (g->on && g->t < 1000) DrawSprite(SP_MOT0 + g->mot, g->x, g->y);
+    }
+    if (held.mode != HM_NONE) {
+        HeldBox(&b);
+        if (InCanvas(&b)) {
+            HeldPos(&x, &y);
+            DrawPiece(&gm.tray[held.slot], x, y, held.size);
+        }
+    }
+    for (c = bits; c < bits + NUM_BITS; c++) {
+        if (!c->on) continue;
+        h = Z(4) + (sword) ((sdword) Z(4) * Sin(c->turn) >> 14);    /* dreht sich */
+        if (h < 1) h = 1;
+        b.l = PIX(c->x);
+        b.t = PIX(c->y) + (Z(8) - h) / 2;
+        FillBox(b.l, b.t, b.l + Z(6), b.t + h, c->col);
+    }
+    for (s = stars; s < stars + NUM_STARS; s++) {
+        if (s->on) DrawSprite(SP_STAR0 + s->size, PIX(s->x), PIX(s->y));
+    }
+    for (f = floats; f < floats + NUM_FLOATS; f++) {
+        if (f->on) PaintFloat(f);
+    }
+}
+
+/***********************************************************************
+ *              Rechtecke zusammensetzen und zeigen
+ ***********************************************************************/
+
+static Boolean sMissed;         /* kein Speicher: etwas blieb ungemalt */
+
+/***********************************************************************
+ *              Compose
+ ***********************************************************************
+ * ZWECK:       Teil des Spielfelds neu zeichnen, in Streifen von hoechstens
+ *              CANVAS_MAX Punkten. Fehlt gerade der Speicher (etwa beim
+ *              Programmstart), wird es in sMissed vermerkt und beim
+ *              naechsten Tick nachgeholt.
+ ***********************************************************************/
+static void
+Compose(sword l, sword t, sword r, sword b)
+{
+    sword y;
+    word  h, i;                 /* so viele Zeilen passen in den Block */
+
+    if (sCol == COL_16) {       /* 4 Bit: nur ganze Bytes, sonst bleiben */
+        l &= ~7;                /* am Rand Punkte stehen */
+        r = (r + 7) & ~7;
+        if (r > W) r = W & ~1;
+    }
+    if (l < 0) l = 0;
+    if (t < hudH) t = hudH;
+    if (r > W) r = W;
+    if (b > H) b = H;
+    if (l >= r || t >= b) return;
+    if (!TexInit() || !MakeTiles()) {
+        sMissed = TRUE;
+        return;
+    }
+    for (i = 0; i < NUM_TEX; i++) texP[i] = (byte *) MemLock(sTex[i]);
+    tileP = (byte *) MemLock(sTiles);
+    h = CANVAS_MAX / (word) (r - l);
+    for (; t < b; t = y) {
+        /* Vergleichen, was noch fehlt, und nicht t + h: bei einem sehr
+         * schmalen Stueck passt h nicht in ein sword */
+        y = ((word) (b - t) > h) ? t + (sword) h : b;
+        if (!CanvasOpen(l, t, r, y)) {
+            sMissed = TRUE;
+            break;
+        }
+        /* mitten im Feld ist von der Stube nichts zu sehen */
+        if (l < brdX || t < brdY || r > brdX + 8 * CS || y > brdY + 8 * CS) {
+            if (l < oven.l || r > oven.r || t < oven.t + Z(14) || y > oven.b) PaintRoom();
+            PaintOven();
+        }
+        if (OVERLAP(l, t, r, y, brdX, brdY, brdX + 8 * CS, brdY + 8 * CS)) PaintCells();
+        PaintThings();
+        CanvasShow();
+    }
+    for (i = 0; i < NUM_TEX; i++) MemUnlock(sTex[i]);
+    MemUnlock(sTiles);
+}
+
+/* Dasselbe, aber die Knoepfe und die Tafel aussparen, die GEOS direkt
+ * zeichnet: Das Rechteck wird in die Teile um jedes ausgesparte Rechteck
+ * zerlegt. So wird nie ueber Schrift gemalt. n = ab diesem pruefen. */
+static void
+ComposeAround(sword l, sword t, sword r, sword b, word n)
+{
+    const Box *x;
+
+    if (l >= r || t >= b) return;
+    for (; n < NUM_SOLID; n++) {
+        x = &solid[n];
+        if (n == SOLID_PANEL && !sPanel) continue;
+        if (!OVERLAP(l, t, r, b, x->l, x->t, x->r, x->b)) continue;
+        ComposeAround(l, t, r, x->t, n + 1);
+        ComposeAround(l, x->b, r, b, n + 1);
+        if (t < x->t) t = x->t;
+        if (b > x->b) b = x->b;
+        ComposeAround(l, t, x->l, b, n + 1);
+        ComposeAround(x->r, t, r, b, n + 1);
+        return;
+    }
+    Compose(l, t, r, b);
+}
+
+/* Die geaenderten Rechtecke dieses Bildes */
+#define MAX_DIRTY   48
+static Box  dirty[MAX_DIRTY];
+static word sDirtyN;
+
+#define AREA(l, t, r, b)    ((dword) (word) ((r) - (l)) * (word) ((b) - (t)))
+
+/***********************************************************************
+ *              Dirty
+ ***********************************************************************
+ * ZWECK:       Ein Rechteck zum Neuzeichnen vormerken. Es wird mit einem
+ *              schon vorgemerkten vereinigt, wenn beide zusammen nicht viel
+ *              mehr Punkte haben als einzeln und noch in ein Stueck passen.
+ *              So erscheint ein Teil immer auf einmal und nicht in Stuecken.
+ ***********************************************************************/
+static void
+Dirty(const Box *n)
+{
+    Box   a = *n, u, *d;
+    word  i;
+    dword size, both;
+
+    if (a.l < 0) a.l = 0;
+    if (a.t < hudH) a.t = hudH;
+    if (a.r > W) a.r = W;
+    if (a.b > H) a.b = H;
+    if (a.l >= a.r || a.t >= a.b) return;
+    for (i = 0; i < sDirtyN; ) {
+        d = &dirty[i];
+        u.l = (a.l < d->l) ? a.l : d->l;
+        u.t = (a.t < d->t) ? a.t : d->t;
+        u.r = (a.r > d->r) ? a.r : d->r;
+        u.b = (a.b > d->b) ? a.b : d->b;
+        size = AREA(u.l, u.t, u.r, u.b);
+        both = AREA(a.l, a.t, a.r, a.b) + AREA(d->l, d->t, d->r, d->b);
+        if (sDirtyN < MAX_DIRTY && (size > CANVAS_MAX || size > both + both / 2 + 500)) {
+            i++;
+            continue;
+        }
+        a = u;
+        *d = dirty[--sDirtyN];          /* herausnehmen und von vorn */
+        i = 0;                          /* mit dem groesseren suchen */
+    }
+    dirty[sDirtyN++] = a;
+}
+
+/***********************************************************************
+ *              Track
+ ***********************************************************************
+ * ZWECK:       Ein bewegliches Ding hat sich geaendert: alte und neue
+ *              Stelle vormerken.
+ * PARAMETER:   s   wo es auf dem Bildschirm steht
+ *              on  ist es jetzt zu sehen? Dann in b.
+ ***********************************************************************/
+static void
+Track(Shown *s, Boolean on, const Box *b)
+{
+    if (s->on) Dirty(&s->box);
+    s->on = on;
+    if (on) {
+        s->box = *b;
+        Dirty(b);
+    }
+}
+
+/***********************************************************************
+ *              LookAtCells
+ ***********************************************************************
+ * ZWECK:       Ausrechnen, wie jede Zelle jetzt aussehen soll: Kachel,
+ *              Landeplatz des Teils in der Hand oder des Tipps, Reihen, die
+ *              dadurch voll wuerden, verschwindende und erloschene Kacheln.
+ *              Was sich gegen cellShown geaendert hat, wird vorgemerkt.
+ ***********************************************************************/
+static void
+LookAtCells(void)
+{
+    const Shape *s = NULL;
+    const Piece *p = NULL;
+    word  i, n, look, gx = 0, gy = 0, dx, dy, k;
+    byte  rows = 0, cols = 0, kind, ghost[MAX_CELLS];
+    word  mark = LK_GHOST;
+    Mask  m, mot;
+    Box   b;
+
+    if (held.mode == HM_DRAG && held.gx >= 0 && ((sOpts & OPT_GHOST) || held.keys)) {
+        p = &gm.tray[held.slot];
+        gx = (word) held.gx;
+        gy = (word) held.gy;
+    } else if (sTipT && held.mode == HM_NONE) {
+        p = &gm.tray[sTipSlot];
+        gx = sTipX;
+        gy = sTipY;
+        if (sClock & 8) mark = LK_GLOW;         /* blinkt */
+    }
+    if (p) {
+        s = &shapes[p->shape];
+        GetMask(&m, &mot);
+        PutMask(&m, p->shape, gx, gy);
+        FullLines(&m, &rows, &cols);
+        /* Sorten auf das Raster w x h verteilen */
+        for (i = k = 0; i < (word) s->w * s->h && i < 25; i++) {
+            if (!(s->row[i / s->w] & (1 << (i % s->w)))) continue;
+            ghost[k] = p->kind[k];
+            k++;
+        }
+    }
+    for (n = 0; n < 64; n++) {
+        kind = gm.cell[n];
+        look = kind;
+        if (popT[n]) {
+            look = popKind[n];
+            if (popT[n] <= POP_STEPS) look |= LK_POP | ((word) popT[n] << LK_PHASE);
+        } else if (landT[n] && kind) look |= LK_LAND;
+        if (sMode == M_LOST && kind && sEndT > (7 - (n >> 3)) * 4) look |= LK_GRAY;
+        dx = (n & 7) - gx;                      /* negativ wird riesig */
+        dy = (n >> 3) - gy;
+        if (p && dx < s->w && dy < s->h && (s->row[dy] & (1 << dx))) {
+            for (i = k = 0; i < dy * s->w + dx; i++) {
+                if (s->row[i / s->w] & (1 << (i % s->w))) k++;
+            }
+            look = ghost[k] | mark;
+            if (held.mode == HM_DRAG && held.keys) look |= LK_CURSOR;
+        }
+        if (p && look && !(look & LK_POP) &&
+            ((rows & (1 << (n >> 3))) || (cols & (1 << (n & 7))))) {
+            look = (look & ~LK_GHOST) | LK_GLOW;
+        }
+        if (look == cellShown[n]) continue;
+        cellShown[n] = look;
+        SetBox(&b, brdX + (sword) (n & 7) * CS, brdY + (sword) (n >> 3) * CS, 0, 0);
+        b.r = b.l + CS;
+        b.b = b.t + CS;
+        Dirty(&b);
+    }
+}
+
+/***********************************************************************
+ *              CheckThings
+ ***********************************************************************
+ * ZWECK:       Bei allem Beweglichen den neuen mit dem zuletzt gezeichneten
+ *              Stand vergleichen und Unterschiede an Dirty melden. Was sich
+ *              nicht geaendert hat, kostet kein Neuzeichnen.
+ ***********************************************************************/
+static void
+CheckThings(void)
+{
+    Flyer *g;
+    Float *f;
+    Bit   *c;
+    Star  *s;
+    Puff  *u;
+    Box    b;
+    word   i, look;
+
+    LookAtCells();
+    for (i = 0; i < NUM_TRAY; i++) {            /* Regal */
+        look = 0;
+        if (gm.tray[i].on && !(held.mode != HM_NONE && held.slot == i)) {
+            look = 0x100 | ((word) gm.tray[i].shape << 9);
+            look |= (trayT[i] > GROW_STEPS) ? GROW_STEPS : trayT[i];
+            look += (word) gm.tray[i].kind[0] << 4;
+        }
+        if (sTipT && i == sTipSlot && (sClock & 8)) look |= 0x8000;
+        if (look == trayShown[i]) continue;
+        trayShown[i] = look;
+        TrayBox(i, &b);
+        Dirty(&b);
+    }
+    if (cat.moved) {
+        CatBox(&b);
+        Track(&cat.shown, TRUE, &b);
+        cat.wag = TRUE;
+    } else if (cat.face) {
+        FaceBox(&b);
+        Dirty(&b);
+    }
+    if (cat.wag) {
+        TailBox(&b);
+        Dirty(&b);
+    }
+    cat.moved = cat.face = cat.wag = FALSE;
+    if (held.mode != HM_NONE || held.shown.on) {
+        HeldBox(&b);
+        if (held.mode == HM_NONE || !held.shown.on ||
+            b.l != held.shown.box.l || b.t != held.shown.box.t ||
+            b.r != held.shown.box.r || b.b != held.shown.box.b) {
+            Track(&held.shown, held.mode != HM_NONE, &b);
+        }
+    }
+    if (mouse.moved) {
+        SpriteBox(SP_NICHE, holeX, floorY, &b);
+        Dirty(&b);
+        mouse.moved = FALSE;
+    }
+    if (sFireNew) {
+        Dirty(&fire);
+        sFireNew = FALSE;
+    }
+    if (sSnowNew) {
+        Dirty(&pane);
+        sSnowNew = FALSE;
+    }
+    if (sSlateNew) {
+        Dirty(&slate);
+        sSlateNew = FALSE;
+    }
+    if (sBubNew) {
+        BubbleBox(&b);
+        Track(&sBubShown, sBubText != NullOptr, &b);
+        sBubNew = FALSE;
+    }
+    for (u = puffs; u < puffs + NUM_PUFFS; u++) {
+        if (!u->on && !u->shown.on) continue;
+        SpriteBox(SP_PUFF2, u->x, u->y, &b);
+        Track(&u->shown, u->on, &b);
+    }
+    for (g = flyers; g < flyers + NUM_FLYERS; g++) {
+        if (!g->on && !g->shown.on) continue;
+        SpriteBox(SP_MOT0 + g->mot, g->x, g->y, &b);
+        Track(&g->shown, g->on && g->t < 1000, &b);
+    }
+    for (f = floats; f < floats + NUM_FLOATS; f++) {
+        if (!f->on && !f->shown.on) continue;
+        FloatBox(f, &b);
+        Track(&f->shown, f->on, &b);
+    }
+    for (s = stars; s < stars + NUM_STARS; s++) {
+        if (!s->on && !s->shown.on) continue;
+        SpriteBox(SP_STAR2, PIX(s->x), PIX(s->y), &b);
+        Track(&s->shown, s->on, &b);
+    }
+    for (c = bits; c < bits + NUM_BITS; c++) {
+        if (!c->on && !c->shown.on) continue;
+        b.l = PIX(c->x);
+        b.t = PIX(c->y);
+        b.r = b.l + Z(6);
+        b.b = b.t + Z(8);
+        Track(&c->shown, c->on, &b);
+    }
+}
+
+/***********************************************************************
+ *              DrawChanges
+ ***********************************************************************
+ * ZWECK:       Alles, was sich seit dem letzten Aufruf geaendert hat, auf
+ *              den Bildschirm bringen.
+ * AUFGERUFEN:  MSG_KKF_TICK
+ * VERAENDERT:  sFull, sPanelNew, sHudDirty (danach 0)
+ ***********************************************************************/
+static void
+DrawChanges(void)
+{
+    word i;
+
+    if (!sOpen) return;
+    CheckThings();
+    if (sMissed) sFull = TRUE;
+    sMissed = FALSE;
+    if (sFull) {                                /* alles neu */
+        sDirtyN = 0;
+        sHudDirty = HUD_ALL;
+    } else {
+        if (sPanelNew && !sPanel) Dirty(&solid[SOLID_PANEL]);
+        if (!sDirtyN && !sHudDirty && !sPanelNew) return;
+    }
+    curGs = @call KKField::MSG_VIS_VUP_CREATE_GSTATE();
+    if (!curGs) return;
+    GrApplyTranslation(curGs, MakeWWFixed(orgX), MakeWWFixed(orgY));
+    if (sPanel && (sPanelNew || sFull)) PaintPanel();
+    if (sFull) {
+        ComposeAround(0, hudH, W, H, 0);
+        PaintSpeech(NULL);
+    }
+    for (i = 0; i < sDirtyN; i++) {
+        ComposeAround(dirty[i].l, dirty[i].t, dirty[i].r, dirty[i].b, 0);
+    }
+    /* Schrift in der Sprechblase, wo eben gemalt wurde */
+    for (i = 0; i < sDirtyN; i++) PaintSpeech(&dirty[i]);
+    if (sHudDirty) PaintHud(sHudDirty);
+    sDirtyN = 0;
+    sFull = FALSE;
+    sHudDirty = 0;
+    sPanelNew = FALSE;
+    GrDestroyState(curGs);
+    curGs = NullHandle;
+}
+
+#pragma code_seg()
