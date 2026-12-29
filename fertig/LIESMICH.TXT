@@ -1,4 +1,4 @@
-KACHELKATER 1.0 FšR FREEGEOS
+KACHELKATER 1.0.2 FšR FREEGEOS
 ============================
 
 Lege bunte Kachelteile auf den Ofen. Volle Reihen und Spalten
@@ -23,5 +23,7 @@ BEDIENUNG
 
 USERDATA\KACHEL.DAT             Rekord, Sterne, angefangenes Spiel
 GEOS.INI  [Kachelkater]         Optionen
+
+Programmiert mit Hilfe von KI (Muse, ChatGPT und Claude)
 
 2026 (c) by M”llerjaner - Johannes M”ller, Syhra
