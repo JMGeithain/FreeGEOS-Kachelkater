@@ -85,4 +85,8 @@ und 20 lange Endlos-Spiele, jeder Nachschub war legbar. Die Klänge sind
 angehört und in Ordnung. Die Animation oben stammt aus dem Prüfstand auf dem PC, der
 denselben Quelltext ausführt; die beiden Bildschirmfotos sind aus FreeGEOS.
 
+## Version 1.0.2 (28. Dezember 2026)
+
+Info-Fenster ergänzt: „Programmiert mit Hilfe von KI (Muse, ChatGPT und Claude)“. Übrige Info-Inhalte, Logo und ESC/OK unverändert; nur die Patch-Version ist erhöht. Von Johannes bestätigt und hochgeladen.
+
 2026 © Johannes Möller, Syhra – Apache-Lizenz 2.0

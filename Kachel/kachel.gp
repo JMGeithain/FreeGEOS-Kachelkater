@@ -1,6 +1,6 @@
 ##############################################################################
 #
-#  PROJEKT:   Kachelkater 1.0 fuer FreeGEOS
+#  PROJEKT:   Kachelkater 1.0.2 fuer FreeGEOS
 #  DATEI:     kachel.gp  -  Geode-Parameter fuer den GLUE-Linker
 #
 ##############################################################################

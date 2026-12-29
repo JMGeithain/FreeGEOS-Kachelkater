@@ -1,6 +1,6 @@
 /***********************************************************************
  *
- *  PROJEKT:   Kachelkater 1.0 fuer FreeGEOS
+ *  PROJEKT:   Kachelkater 1.0.2 fuer FreeGEOS
  *  DATEI:     kachel.goc  -  Hauptdatei: Klassen, Oberflaeche, Nachrichten
  *
  *  Ein Legespiel am warmen Kachelofen: Bunte Kachelteile werden auf ein
@@ -352,17 +352,22 @@
 @object GenInteractionClass KKAboutDialog = {
     GI_visMoniker = "Info \237ber Kachelkater";
     GI_comp = @KKAboutLine1, @KKAboutLine2, @KKAboutLogoGlyph,
-              @KKAboutLine4, @KKAboutLine5, @KKAboutOK;
+              @KKAboutLine4, @KKAboutLine5, @KKAboutLine6, @KKAboutOK;
     GII_visibility = GIV_DIALOG;
     GII_attrs = @default | GIA_MODAL | GIA_NOT_USER_INITIATABLE;
     HINT_CENTER_CHILDREN_HORIZONTALLY;
     HINT_MINIMUM_SIZE = { SST_PIXELS | 280, 0, 0 };     /* ganzer Titel */
 }
 @object GenGlyphClass KKAboutLine1 = { GI_visMoniker = "Kachelkater"; }
-@object GenGlyphClass KKAboutLine2 = { GI_visMoniker = "Version 1.0"; }
+@object GenGlyphClass KKAboutLine2 = { GI_visMoniker = "Version 1.0.2"; }
 @object GenGlyphClass KKAboutLogoGlyph = { GI_visMoniker = list { @KKAboutLogo }; }
 @object GenGlyphClass KKAboutLine4 = { GI_visMoniker = "2026 \251 by M\232llerjaner"; }
 @object GenGlyphClass KKAboutLine5 = { GI_visMoniker = "Johannes M\232ller, Syhra"; }
+/* KI-Zeile (Johannes, 28.12.2026): ehrlich sagen, dass das
+ * Programm mit Hilfe von KI entstanden ist. Sie steht als
+ * letzte Zeile vor dem OK-Knopf; uebrige Info und Logo
+ * bleiben unveraendert, ESC/OK schliessen wie bisher. */
+@object GenGlyphClass KKAboutLine6 = { GI_visMoniker = "Programmiert mit Hilfe von KI (Muse, ChatGPT und Claude)"; }
 /* VMO_CANCEL: auch Esc schliesst das Fenster */
 @object GenTriggerClass KKAboutOK = {
     GI_visMoniker = @VMO_CANCEL, "OK";
@@ -1155,7 +1160,7 @@ Fullscreen(void)
             else used = FALSE;
             break;
         case VC_BACKSPACE: TryUndo(); break;
-        case VC_F1:     HelpSendHelpNotification(HT_NORMAL_HELP, "TOC", HELP_FILE);
+        case VC_F1:     @call KKPrimary::MSG_META_BRING_UP_HELP(); /* 1.0.1: Hilfe ueber die Oberflaeche */
                         break;
         case VC_F2:     Restart(); break;
         default:        used = FALSE;
