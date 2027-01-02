@@ -1,0 +1,41 @@
+# TOC | Kachelkater – Hilfe
+Lege die Teile vom Regal auf den Kachelofen. Volle Reihen und Spalten verschwinden, das Feuer brennt höher, und der Kater freut sich mit.
+> So geht es -> Spiel
+> Punkte -> Punkte
+> Aufgaben -> Aufgaben
+> Steuerung -> Steuerung
+
+# Spiel | So geht es
+Im Regal liegen drei Teile.
+* Zieh ein Teil mit der Maus auf den Ofen. Oder klick erst auf das Teil und dann auf den Platz.
+* Ein dunkler Umriss zeigt, wo es landet. Leuchtet eine Reihe golden, wird sie voll.
+* Sind alle drei Teile gelegt, kommen neue. Die neuen passen immer alle, wenn du sie in der richtigen Reihenfolge legst.
+* Passt keins der übrigen Teile mehr auf das Feld von 8 mal 8, ist das Spiel vorbei.
+**Wenn du nicht weiterkommst**
+* **Zurück** nimmt das letzte Teil zurück.
+* **Tipp** zeigt Teil und Platz.
+
+# Punkte | Punkte
+* Eine volle Reihe oder Spalte verschwindet. Mehrere auf einmal zählen viel mehr.
+* Schaffst du innerhalb von drei Teilen wieder eine Reihe, bleibst du in Folge: Das Feuer brennt höher, und die Punkte steigen bis zum Achtfachen.
+Im **Endlos-Spiel** geht es um so viele Punkte wie möglich. Es wird beim Beenden gesichert, der Rekord bleibt stehen.
+
+# Aufgaben | Aufgaben
+Es gibt 60 Aufgaben. Räume die Kacheln mit den gesuchten Bildern ab: Fisch, Wolle, Maus oder Glocke. Auf der Schiefertafel steht, wie viele noch fehlen.
+**Drei Sterne** gibt es ohne Tipp mit höchstens so vielen Teilen wie im Ziel.
+
+# Steuerung | Steuerung
+**Maus:** Teil ziehen, oder Klick auf das Teil und Klick auf den Platz.
+**Tasten**
+* **1, 2, 3** oder **Tab:** Teil nehmen
+* **Pfeiltasten:** Teil schieben
+* **Leertaste** oder **Eingabe:** Teil legen
+* **Esc:** Teil zurück ins Regal
+* **Z** oder **Rücktaste:** letztes Teil zurücknehmen
+* **H:** Tipp
+* **N** oder **F2:** von vorn
+* **E:** Endlos-Spiel
+* **A:** Aufgabe auswählen
+* **V:** volle Fenstergröße
+* **T:** Töne
+* **F1:** diese Hilfe

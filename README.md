@@ -1,5 +1,8 @@
 # Kachelkater für FreeGEOS
 
+**Hilfe neu gesetzt (2. Januar 2027):** Inhaltsverzeichnis mit eingerückten blauen Pfeilen, Schrift und Abstände wie in den Originalhilfen. Die Taste F1 und das Fragezeichen öffnen sie wie bisher. Am Programm ändert sich nichts, es genügt, `fertig/KACHELH.000` nach `USERDATA\HELP` zu kopieren. Der Text steht in `hilfe/kachelkater.txt`, gebaut wird mit
+`python3 tools/hilfe.py hilfe/kachelkater.txt "Kachelkater Hilfe" fertig/KACHELH.000`.
+
 Ein Legespiel am warmen Kachelofen: Bunte Kachelteile kommen auf ein Feld von
 8 x 8. Volle Reihen und Spalten verschwinden, das Feuer brennt höher, und der
 Kater freut sich mit.
